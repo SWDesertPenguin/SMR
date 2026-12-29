@@ -21,7 +21,7 @@ let pendingInstall = false;  // "Restart Now" was chosen with unsaved tabs; inst
 let rendererReady = false;   // true once the window's page has finished loading and can take tabs:open
 let pendingOpenPaths = [];   // files asked for before the window could show them (Finder launch, argv)
 
-const watchers = new Map();      // path -> fs.FSWatcher
+const watchers = new Map();      // path -> { close() }: an fs.FSWatcher or a poller
 const watchDebounce = new Map(); // path -> timeout handle
 const openDocs = new Set();      // paths the renderer has open; smr-doc:// only serves beside these
 
@@ -289,16 +289,39 @@ function scheduleCheck(filePath, eventType, delay, attempt) {
   }, delay));
 }
 
+const POLL_INTERVAL_MS = 2000;
+
+// Fallback for files fs.watch can't handle: compare the file's stats on a timer.
+function startPolling(filePath) {
+  const onStat = (curr, prev) => {
+    // Reading the file can touch its atime, so only mtime and size count. A missing
+    // file reports zeroed stats, the first time with prev zeroed too.
+    if (curr.mtimeMs !== 0 && curr.mtimeMs === prev.mtimeMs && curr.size === prev.size) return;
+    scheduleCheck(filePath, 'change', WATCH_DEBOUNCE_MS, 0);
+  };
+  fs.watchFile(filePath, { interval: POLL_INTERVAL_MS }, onStat);
+  watchers.set(filePath, { close: () => fs.unwatchFile(filePath, onStat) });
+}
+
 function startWatching(filePath) {
   try {
     // Debounce: editors often fire several events per save.
     const w = fs.watch(filePath, (eventType) => {
       scheduleCheck(filePath, eventType, WATCH_DEBOUNCE_MS, 0);
     });
+    // The try/catch only sees synchronous failures. A watch can also fail later
+    // (UNKNOWN on network shares that can't report changes, EPERM when the folder
+    // goes away), which arrives as an 'error' event; with no listener that is an
+    // uncaught exception and Electron shows its main-process error dialog.
+    w.on('error', (err) => {
+      console.error('watch failed, polling instead:', err);
+      w.close();
+      if (watchers.get(filePath) === w) startPolling(filePath);
+    });
     watchers.set(filePath, w);
   } catch (err) {
-    // Non-fatal: watching just won't work for this file.
-    console.error('watch failed:', err);
+    console.error('watch failed, polling instead:', err);
+    startPolling(filePath);
   }
 }
 

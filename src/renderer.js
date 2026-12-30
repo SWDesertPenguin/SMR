@@ -21,6 +21,7 @@ const elPreview = document.getElementById('preview-pane');
 const elEditors = document.getElementById('editors');
 const elTabs = document.getElementById('tabs');
 const elDropOverlay = document.getElementById('drop-overlay');
+const elDropMsg = elDropOverlay.querySelector('.drop-msg');
 const btnTheme = document.getElementById('btn-theme');
 const btnRemote = document.getElementById('btn-remote');
 const btnToc = document.getElementById('btn-toc');
@@ -610,11 +611,12 @@ function removeTab(tab) {
   else showEmpty();
 }
 
-// --- Moving a tab to its own window ----------------------------------------
+// --- Moving a tab to another window ----------------------------------------
 // The tab's whole state goes along, unsaved text included, except its undo history,
 // which belongs to the textarea and can't be handed over.
-async function detachTab(tab, atCursor) {
-  if (tabs.length < 2 || tab.detaching) return; // a window's only tab already has its own
+// `how` is passed on to main and picks the destination (see tab:move there).
+async function moveTab(tab, how) {
+  if (tab.detaching) return;
   tab.detaching = true;
   if (tab.id === activeId) settleView(tab);
   tab.el.readOnly = true; // an edit made during the hand-over would be lost
@@ -622,42 +624,84 @@ async function detachTab(tab, atCursor) {
   const { value: text, selectionStart, selectionEnd } = tab.el;
   let moved = false;
   try {
-    moved = await window.md.detachTab({ path, name, saved, bom, eol, conflict, missing, view, text, selectionStart, selectionEnd }, atCursor);
+    moved = await window.md.moveTab({ path, name, saved, bom, eol, conflict, missing, view, text, selectionStart, selectionEnd }, how);
   } catch (err) {
     console.error('moving tab failed:', err);
   }
   tab.detaching = false;
   tab.el.readOnly = false;
-  if (moved) removeTab(tab);
+  if (!moved) return;
+  removeTab(tab);
+  if (tabs.length === 0) window.md.forceQuit(); // its last tab has left; close the window
 }
 
-function adoptTab(data) {
-  const { path, name, saved, bom, eol, conflict, missing, view } = data;
+// Give the active tab a window of its own. A window's only tab already has one.
+function detachActive() {
+  if (tabs.length > 1) moveTab(getActiveTab(), {});
+}
+
+// Merge All Windows: hand everything to window `into`. A tab it refuses stays here.
+async function mergeInto(into) {
+  for (const tab of [...tabs]) {
+    if (tabs.includes(tab)) await moveTab(tab, { into });
+  }
+  if (tabs.length === 0) window.md.forceQuit(); // covers a window that had no tabs to start with
+}
+
+// Whether a tab holds text that is nowhere on disk.
+const hasOnlyCopy = (tab) => isDirty(tab) || tab.missing;
+
+function adoptTab({ id, tab: data, activate }) {
+  const { path, saved, bom, eol, conflict, missing, view } = data;
+  let { name } = data;
+  // One file never gets two tabs here. Keep whichever copy has unsaved text, and refuse
+  // the move if both do and they differ, since one of them would be lost.
+  const existing = path ? tabs.find((t) => samePath(t.path, path, window.md.platform)) : null;
+  if (existing) {
+    const incomingWork = data.text !== saved || missing;
+    if (incomingWork && hasOnlyCopy(existing) && data.text !== existing.el.value) {
+      switchTab(existing.id);
+      window.md.tabAdopted(id, false);
+      return;
+    }
+    if (!incomingWork || hasOnlyCopy(existing)) {
+      if (activate) switchTab(existing.id);
+      window.md.tabAdopted(id, true);
+      return;
+    }
+  }
+  // Untitled numbers are per window, so an arriving one may already be taken here.
+  const untitled = path ? null : /^Untitled-(\d+)$/.exec(name);
+  if (untitled) {
+    untitledCount = Math.max(untitledCount, Number(untitled[1]));
+    if (tabs.some((t) => t.name === name)) name = `Untitled-${++untitledCount}`;
+  }
   const tab = makeTab({ path, name });
   Object.assign(tab, { saved, bom, eol, conflict, missing, view });
   tab.el.value = data.text;
   tab.el.setSelectionRange(data.selectionStart, data.selectionEnd);
-  // Keep the next new file here from taking the same Untitled number.
-  const untitled = path ? null : /^Untitled-(\d+)$/.exec(name);
-  if (untitled) untitledCount = Math.max(untitledCount, Number(untitled[1]));
+  const show = activate || !getActiveTab() || existing?.id === activeId;
+  if (existing) removeTab(existing);
   afterTabsChange();
-  switchTab(tab.id);
-  window.md.tabAdopted();
+  if (show) switchTab(tab.id);
+  window.md.tabAdopted(id, true);
 }
 
 const DRAG_START_PX = 5;  // movement before a press on a tab counts as a drag
 const TEAR_OFF_PX = 40;   // distance from the tab strip at which letting go tears it off
 
-// Drag a tab clear of the strip to give it its own window. Pointer capture keeps the
+// Drag a tab clear of the strip to give it its own window, or onto another SMR window to
+// move it there. Main works out which window is under the cursor. Pointer capture keeps the
 // drag alive outside this window. The strip takes the capture, not the tab, because
 // renderTabBar() replaces the tab elements.
 function initTabDrag() {
   let drag = null; // { tab, id, x, y, ghost }
 
+  const isOutside = (e) => e.clientX < 0 || e.clientX > window.innerWidth || e.clientY < 0 || e.clientY > window.innerHeight;
   const isTornOff = (e) => {
     const r = elTabs.getBoundingClientRect();
     return e.clientY > r.bottom + TEAR_OFF_PX || e.clientY < r.top - TEAR_OFF_PX
-      || e.clientX < 0 || e.clientX > window.innerWidth;
+      || isOutside(e);
   };
 
   const end = () => {
@@ -667,11 +711,12 @@ function initTabDrag() {
     ghost?.remove();
     document.body.classList.remove('tab-dragging');
     if (elTabs.hasPointerCapture(id)) elTabs.releasePointerCapture(id);
+    window.md.dragTab(false);
   };
 
   elTabs.addEventListener('pointerdown', (e) => {
     const el = e.target.closest('.tab');
-    if (e.button !== 0 || !el || e.target.closest('.tab-close') || tabs.length < 2) return;
+    if (e.button !== 0 || !el || e.target.closest('.tab-close')) return;
     const tab = tabs.find((t) => String(t.id) === el.dataset.id);
     if (tab) drag = { tab, id: e.pointerId, x: e.clientX, y: e.clientY, ghost: null };
   });
@@ -687,7 +732,8 @@ function initTabDrag() {
       document.body.append(drag.ghost);
       document.body.classList.add('tab-dragging');
     }
-    const torn = isTornOff(e);
+    window.md.dragTab(isOutside(e));
+    const torn = isTornOff(e) && tabs.length > 1;
     drag.ghost.textContent = torn ? `${drag.tab.name} (new window)` : drag.tab.name;
     drag.ghost.classList.toggle('torn', torn);
     drag.ghost.style.left = `${e.clientX + 12}px`;
@@ -701,7 +747,7 @@ function initTabDrag() {
     if (!ghost || !tabs.includes(tab)) return;
     // The capture sends this press's click to the strip instead of the tab, so a drag
     // that goes nowhere (a click with a slight wobble) selects the tab here.
-    if (tearOff) detachTab(tab, true);
+    if (tearOff) moveTab(tab, { dropped: true, only: tabs.length === 1 });
     else switchTab(tab.id);
   });
   window.addEventListener('pointercancel', end);
@@ -1281,6 +1327,11 @@ window.addEventListener('drop', async (e) => {
 // --- Wire up IPC + controls ------------------------------------------------
 window.md.onOpenTabs((list) => { (list || []).forEach(openFile); });
 window.md.onAdoptTab(adoptTab);
+window.md.onMergeInto(mergeInto);
+window.md.onDropHint((on) => {
+  elDropMsg.textContent = on ? 'Drop to move the tab here' : 'Drop to open';
+  elDropOverlay.classList.toggle('visible', on);
+});
 window.md.onSettingsChanged((changed) => { if (changed.theme) applyTheme(changed.theme, false); });
 window.md.onFileChanged(onFileChanged);
 window.md.onFileGone(onFileGone);
@@ -1293,7 +1344,7 @@ window.md.onMenuAction((action) => {
     case 'save-as': saveActiveAs(); break;
     case 'reload': reloadActive(); break;
     case 'close-tab': if (activeId) closeTab(activeId); break;
-    case 'detach-tab': if (activeId) detachTab(getActiveTab(), false); break;
+    case 'detach-tab': detachActive(); break;
     case 'next-tab': cycleTab(1); break;
     case 'prev-tab': cycleTab(-1); break;
     case 'toggle-theme': toggleTheme(); break;

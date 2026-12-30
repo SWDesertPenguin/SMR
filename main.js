@@ -19,12 +19,16 @@ protocol.registerSchemesAsPrivileged([{ scheme: 'smr-doc', privileges: { standar
 //   win         the BrowserWindow
 //   ready       the page has loaded and can take tabs:open
 //   pending     files asked for before it was ready
-//   incoming    a tab torn off another window, waiting for the page to pick it up
+//   incoming    tabs moved from other windows, by id, until the page has taken them in
+//   focusOrder  higher means focused more recently; stands in for stacking order
 //   docs        paths its tabs have open; drives the watchers and the smr-doc:// check
 //   dirtyCount  mirrored from the renderer so the close handler stays synchronous
 //   forceClose  the user has settled this window's unsaved work; let it close
+//   mergeInto   id of the window to hand all tabs to once loaded (Merge All Windows)
 //   settle      resolver for a quit that is waiting on this window's unsaved-work prompt
 const windows = new Map();
+let focusCount = 0;
+let nextMoveId = 1;
 let lastFocused = null;      // state of the window the user was last in
 let launchPaths = [];        // files asked for before the app could make a window (Finder launch)
 
@@ -150,10 +154,10 @@ function placeBeside(source, atCursor) {
   };
 }
 
-// Open a window. `paths` are files to open in it, `incoming` a tab moved from another
-// window, and `atCursor` puts it where that tab was dropped. The first window comes back
+// Open a window. `paths` are files to open in it, and `atCursor` puts it where a tab was
+// dropped. The first window comes back
 // where the last session left it; later ones open beside the current one.
-function createWindow({ paths = [], incoming = null, atCursor = false } = {}) {
+function createWindow({ paths = [], atCursor = false } = {}) {
   const settings = readSettings();
   const first = windows.size === 0;
   // Same order the renderer uses, minus localStorage, which main can't see: a user
@@ -177,12 +181,13 @@ function createWindow({ paths = [], incoming = null, atCursor = false } = {}) {
   });
   const contents = win.webContents;
   const id = contents.id; // read now: webContents is gone by the time 'closed' fires
-  const state = { win, ready: false, pending: [...paths], incoming, docs: new Set(), dirtyCount: 0, forceClose: false, settle: null };
-  // The moved tab's images are requested before its window reports its paths.
-  if (incoming?.tab.path) state.docs.add(incoming.tab.path);
+  const state = { win, ready: false, pending: [...paths], incoming: new Map(), focusOrder: ++focusCount, docs: new Set(), dirtyCount: 0, forceClose: false, settle: null, mergeInto: null };
   windows.set(id, state);
   lastFocused = state;
-  win.on('focus', () => { lastFocused = state; });
+  win.on('focus', () => {
+    lastFocused = state;
+    state.focusOrder = ++focusCount;
+  });
 
   if (first && settings.maximized === true) win.maximize();
 
@@ -193,8 +198,10 @@ function createWindow({ paths = [], incoming = null, atCursor = false } = {}) {
   contents.on('did-start-loading', () => { state.ready = false; });
   contents.on('did-finish-load', () => {
     state.ready = true;
-    if (state.incoming) contents.send('tab:adopt', state.incoming.tab);
+    state.incoming.forEach((move) => contents.send('tab:adopt', move.message));
     state.pending.splice(0).forEach((p) => pushOpen(state, p));
+    if (state.mergeInto !== null) contents.send('window:merge-into', state.mergeInto);
+    state.mergeInto = null;
   });
 
   // Open external links in the system browser instead of replacing the app.
@@ -214,7 +221,7 @@ function createWindow({ paths = [], incoming = null, atCursor = false } = {}) {
   contents.on('render-process-gone', (_event, details) => {
     console.error('render-process-gone:', details);
     settleWindow(state, false);
-    finishIncoming(state, false);
+    for (const moveId of [...state.incoming.keys()]) finishMove(state, moveId, false);
     dialog.showErrorBox('SMR stopped unexpectedly', `The window's process exited (${details.reason}). SMR will reload it; unsaved changes in open tabs are lost.`);
     if (!win.isDestroyed()) win.reload();
   });
@@ -234,18 +241,53 @@ function createWindow({ paths = [], incoming = null, atCursor = false } = {}) {
     windows.delete(id);
     if (lastFocused === state) lastFocused = null;
     settleWindow(state, true);
-    finishIncoming(state, false);
+    for (const moveId of [...state.incoming.keys()]) finishMove(state, moveId, false);
+    setDropTarget(null);
     syncWatchers();
   });
   return state;
 }
 
-// Tell the window a moved tab came from whether it arrived. Only then does that window
-// drop its copy, so a failure here can't lose unsaved text.
-function finishIncoming(state, ok) {
-  const incoming = state.incoming;
-  state.incoming = null;
-  if (incoming) incoming.done(ok);
+// Hand a tab to a window, now or once its page has loaded. Resolves true when that
+// window has it. Only then does the one it came from drop its copy, so a failure on the
+// way can't lose unsaved text.
+function moveTabTo(state, tab, activate) {
+  const id = nextMoveId++;
+  const message = { id, tab, activate };
+  // The tab's images are requested before its new window reports its paths.
+  if (tab.path) state.docs.add(tab.path);
+  return new Promise((done) => {
+    state.incoming.set(id, { message, done });
+    if (state.ready) state.win.webContents.send('tab:adopt', message);
+  });
+}
+
+function finishMove(state, id, ok) {
+  const move = state.incoming.get(id);
+  state.incoming.delete(id);
+  if (move) move.done(ok);
+}
+
+// The window a tab dragged out of `source` is over, or null. The source has focus during
+// the drag, so anywhere it covers is its own; elsewhere the most recently used wins.
+function windowUnderCursor(source) {
+  const { x, y } = screen.getCursorScreenPoint();
+  const under = ({ win }) => {
+    const b = win.getBounds();
+    return win.isVisible() && !win.isMinimized() && x >= b.x && x < b.x + b.width && y >= b.y && y < b.y + b.height;
+  };
+  if (under(source)) return null;
+  return [...windows.values()].filter((s) => s !== source && under(s)).sort((a, b) => b.focusOrder - a.focusOrder)[0] || null;
+}
+
+// Highlight the window a dragged tab would land in, and clear the previous one.
+let dropTarget = null;
+function setDropTarget(state) {
+  if (state === dropTarget) return;
+  const show = (s, on) => { if (s && !s.win.isDestroyed()) s.win.webContents.send('tab:drop-hint', on); };
+  show(dropTarget, false);
+  show(state, true);
+  dropTarget = state;
 }
 
 // --- Reading -------------------------------------------------------------
@@ -487,18 +529,59 @@ async function openInNewWindow() {
   if (paths.length > 0) createWindow({ paths });
 }
 
-// Move a tab into a window of its own. The renderer sends the tab's full state, unsaved
-// text included, and drops its copy only if this resolves true.
-ipcMain.handle('tab:detach', (_evt, { tab, atCursor } = {}) => {
-  if (!tab || typeof tab.text !== 'string' || typeof tab.saved !== 'string' || typeof tab.name !== 'string') return false;
+// Move a tab out of the window that sends it, unsaved text included. It goes to window
+// `into` when one is named (Merge All Windows), to the window under the cursor when it was
+// `dropped` on one, and otherwise to a new window, unless it is the sender's `only` tab
+// and already has a window to itself.
+ipcMain.handle('tab:move', async (evt, { tab, dropped, only, into } = {}) => {
+  const source = stateOf(evt);
+  if (!source || !tab || typeof tab.text !== 'string' || typeof tab.saved !== 'string' || typeof tab.name !== 'string') return false;
   if (tab.path !== null && !isMarkdown(tab.path)) return false;
-  return new Promise((done) => { createWindow({ incoming: { tab, done }, atCursor: atCursor === true }); });
+  if (into !== undefined) {
+    const target = windows.get(into);
+    return target && target !== source ? moveTabTo(target, tab, false) : false;
+  }
+  const target = dropped === true ? windowUnderCursor(source) : null;
+  if (!target && only === true) return false;
+  const state = target || createWindow({ atCursor: dropped === true });
+  const moved = await moveTabTo(state, tab, true);
+  if (moved && target && !target.win.isDestroyed()) target.win.focus();
+  return moved;
 });
 
-ipcMain.on('tab:adopted', (evt) => {
+// The window a tab was sent to has taken it in, or refused it because both windows hold
+// different unsaved edits to the same file.
+ipcMain.on('tab:adopted', (evt, { id, ok } = {}) => {
   const state = stateOf(evt);
-  if (state) finishIncoming(state, true);
+  const move = state?.incoming.get(id);
+  if (!move) return;
+  finishMove(state, id, ok === true);
+  if (ok === true) return;
+  showMessageBox(state.win, {
+    type: 'warning',
+    message: `${move.message.tab.name} was not moved`,
+    detail: 'Both windows have different unsaved changes to this file. Save or close it in one of them, then try again.'
+  }).catch(() => {});
 });
+
+// A tab is being dragged outside its window, or the drag is over.
+ipcMain.on('tab:drag', (evt, active) => {
+  const source = stateOf(evt);
+  setDropTarget(source && active === true ? windowUnderCursor(source) : null);
+});
+
+// Pull every other window's tabs into the current one. Each window hands its tabs over
+// itself and closes when it has none left.
+function mergeWindows() {
+  const target = currentState();
+  if (!target) return;
+  const id = target.win.webContents.id;
+  for (const state of windows.values()) {
+    if (state === target) continue;
+    if (state.ready) state.win.webContents.send('window:merge-into', id);
+    else state.mergeInto = id; // still loading; it follows once it has its tabs
+  }
+}
 
 // Drag-and-drop hands us a path; we centralize read + the md-only check here.
 ipcMain.handle('file:open-path', (evt, filePath) => {
@@ -588,9 +671,9 @@ ipcMain.handle('dialog:save', async (evt, { content, name }) => {
 ipcMain.handle('watch:set', (evt, paths) => {
   const state = stateOf(evt);
   if (!state) return;
-  // A moved tab is registered before its page knows about it; keep it until it lands.
-  const incoming = state.incoming?.tab.path;
-  state.docs = new Set((Array.isArray(paths) ? paths : []).concat(incoming || []).filter((p) => typeof p === 'string' && p && isMarkdown(p)));
+  // Moved tabs are registered before the page knows about them; keep them until they land.
+  const incoming = [...state.incoming.values()].map((move) => move.message.tab.path);
+  state.docs = new Set((Array.isArray(paths) ? paths : []).concat(incoming).filter((p) => typeof p === 'string' && p && isMarkdown(p)));
   syncWatchers();
 });
 
@@ -897,6 +980,7 @@ function buildMenu() {
         { label: 'Open…', accelerator: 'CmdOrCtrl+O', click: () => sendMenuAction('open') },
         { label: 'Open in New Window…', accelerator: 'CmdOrCtrl+Shift+O', click: openInNewWindow },
         { label: 'Move Tab to New Window', click: () => sendMenuAction('detach-tab') },
+        { label: 'Merge All Windows', click: mergeWindows },
         { type: 'separator' },
         { label: 'Save', accelerator: 'CmdOrCtrl+S', click: () => sendMenuAction('save') },
         { label: 'Save As…', accelerator: 'CmdOrCtrl+Shift+S', click: () => sendMenuAction('save-as') },

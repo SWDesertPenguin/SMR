@@ -38,6 +38,8 @@ contextBridge.exposeInMainWorld('md', {
   openRelative: (docPath, href) => ipcRenderer.invoke('file:open-relative', { docPath, href }),
   save: (filePath, content) => ipcRenderer.invoke('file:save', { path: filePath, content }),
   read: (filePath) => ipcRenderer.invoke('file:read', filePath),
+  // Move a tab to a window of its own; resolves true once that window has it.
+  detachTab: (tab, atCursor) => ipcRenderer.invoke('tab:detach', { tab, atCursor }),
   setWatched: (paths) => ipcRenderer.invoke('watch:set', paths),
   confirmClose: (name) => ipcRenderer.invoke('dialog:confirm-close', name),
   confirmQuit: (n) => ipcRenderer.invoke('dialog:confirm-quit', n),
@@ -47,16 +49,29 @@ contextBridge.exposeInMainWorld('md', {
   // window-close handler can decide synchronously.
   notifyDirty: (n) => ipcRenderer.send('app:dirty', n),
 
+  // Renderer → main: a tab moved from another window has been taken in.
+  tabAdopted: () => ipcRenderer.send('tab:adopted'),
+
   // Renderer → main: the quit flow finished; proceed with closing the window.
   forceQuit: () => ipcRenderer.send('app:force-quit'),
 
   // Renderer → main: the quit flow was cancelled or a save failed; abandon any
-  // install that was waiting on it.
+  // quit or install that was waiting on it.
   cancelQuit: () => ipcRenderer.send('app:quit-cancelled'),
 
   // Main → renderer: open one or more files (launch arg, file association, recent).
   onOpenTabs: (cb) => {
     ipcRenderer.on('tabs:open', (_evt, payload) => cb(payload));
+  },
+
+  // Main → renderer: take in a tab moved from another window.
+  onAdoptTab: (cb) => {
+    ipcRenderer.on('tab:adopt', (_evt, tab) => cb(tab));
+  },
+
+  // Main → renderer: another window changed a shared setting.
+  onSettingsChanged: (cb) => {
+    ipcRenderer.on('settings:changed', (_evt, partial) => cb(partial));
   },
 
   // Main → renderer: a watched file changed on disk.

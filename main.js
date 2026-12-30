@@ -14,16 +14,22 @@ process.on('unhandledRejection', (err) => console.error('unhandled rejection:', 
 // Schemes have to be registered before the app is ready.
 protocol.registerSchemesAsPrivileged([{ scheme: 'smr-doc', privileges: { standard: true, secure: true } }]);
 
-let mainWindow = null;
-let forceClose = false;      // set true once the user confirms quitting with unsaved work
-let dirtyCount = 0;          // mirrored from the renderer so the close handler stays synchronous
-let pendingInstall = false;  // "Restart Now" was chosen with unsaved tabs; install once the quit flow finishes
-let rendererReady = false;   // true once the window's page has finished loading and can take tabs:open
-let pendingOpenPaths = [];   // files asked for before the window could show them (Finder launch, argv)
+// One entry per open window, keyed by webContents id. Each window owns its own tabs, so
+// everything that depends on them is tracked per window:
+//   win         the BrowserWindow
+//   ready       the page has loaded and can take tabs:open
+//   pending     files asked for before it was ready
+//   incoming    a tab torn off another window, waiting for the page to pick it up
+//   docs        paths its tabs have open; drives the watchers and the smr-doc:// check
+//   dirtyCount  mirrored from the renderer so the close handler stays synchronous
+//   forceClose  the user has settled this window's unsaved work; let it close
+//   settle      resolver for a quit that is waiting on this window's unsaved-work prompt
+const windows = new Map();
+let lastFocused = null;      // state of the window the user was last in
+let launchPaths = [];        // files asked for before the app could make a window (Finder launch)
 
 const watchers = new Map();      // path -> { close() }: an fs.FSWatcher or a poller
 const watchDebounce = new Map(); // path -> timeout handle
-const openDocs = new Set();      // paths the renderer has open; smr-doc:// only serves beside these
 
 // The reader only deals in Markdown; MD_EXTS (src/pure.mjs) drives both these dialog
 // filters and the per-path extension check used at every entry point.
@@ -104,23 +110,59 @@ function usableBounds(saved) {
 }
 
 // Remember where the window was (its restored size if it is maximized) and whether
-// it was maximized, for the next launch.
-function saveWindowState() {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  writeSettings({ windowBounds: mainWindow.getNormalBounds(), maximized: mainWindow.isMaximized() });
+// it was maximized, for the next launch. With several windows the last one closed wins.
+function saveWindowState(win) {
+  writeSettings({ windowBounds: win.getNormalBounds(), maximized: win.isMaximized() });
 }
 
-function createWindow() {
-  forceClose = false; // a fresh window starts with no pending force-quit
+const stateOf = (evt) => windows.get(evt.sender.id);
+
+// The window a menu item or an app-level event should act on.
+function currentState() {
+  const focused = BrowserWindow.getFocusedWindow();
+  return (focused && windows.get(focused.webContents.id)) || lastFocused || [...windows.values()][0] || null;
+}
+
+// A message box on `win`, or a free-standing one when there is no window to attach to.
+function showMessageBox(win, options) {
+  return win && !win.isDestroyed() ? dialog.showMessageBox(win, options) : dialog.showMessageBox(options);
+}
+
+const CASCADE_PX = 30;
+const DEFAULT_SIZE = { width: 1100, height: 800 };
+
+// Where a window opened from another one goes: the same size, stepped down and right,
+// or with its tab strip under the cursor when a tab was dropped there. Kept inside the
+// work area of the display it lands on.
+function placeBeside(source, atCursor) {
+  const from = source ? source.win.getNormalBounds() : { x: 0, y: 0, ...DEFAULT_SIZE };
+  const cursor = screen.getCursorScreenPoint();
+  const x = atCursor ? cursor.x - 100 : from.x + CASCADE_PX;
+  const y = atCursor ? cursor.y - 90 : from.y + CASCADE_PX;
+  const wa = (atCursor ? screen.getDisplayNearestPoint(cursor) : screen.getDisplayMatching({ ...from, x, y })).workArea;
+  const width = Math.min(from.width, wa.width);
+  const height = Math.min(from.height, wa.height);
+  return {
+    x: Math.max(wa.x, Math.min(x, wa.x + wa.width - width)),
+    y: Math.max(wa.y, Math.min(y, wa.y + wa.height - height)),
+    width,
+    height
+  };
+}
+
+// Open a window. `paths` are files to open in it, `incoming` a tab moved from another
+// window, and `atCursor` puts it where that tab was dropped. The first window comes back
+// where the last session left it; later ones open beside the current one.
+function createWindow({ paths = [], incoming = null, atCursor = false } = {}) {
   const settings = readSettings();
+  const first = windows.size === 0;
   // Same order the renderer uses, minus localStorage, which main can't see: a user
   // migrating from it gets the OS color for one launch, then the saved theme.
   const dark = settings.theme === 'dark' || (settings.theme !== 'light' && nativeTheme.shouldUseDarkColors);
-  mainWindow = new BrowserWindow({
-    width: 1100,
-    height: 800,
+  const win = new BrowserWindow({
+    ...DEFAULT_SIZE,
     // Saved bounds go to the constructor so the window opens in place, not after a jump.
-    ...usableBounds(settings.windowBounds),
+    ...(first ? usableBounds(settings.windowBounds) : placeBeside(currentState(), atCursor)),
     minWidth: MIN_WIDTH,
     minHeight: MIN_HEIGHT,
     backgroundColor: dark ? BG_DARK : BG_LIGHT,
@@ -133,26 +175,35 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js')
     }
   });
+  const contents = win.webContents;
+  const id = contents.id; // read now: webContents is gone by the time 'closed' fires
+  const state = { win, ready: false, pending: [...paths], incoming, docs: new Set(), dirtyCount: 0, forceClose: false, settle: null };
+  // The moved tab's images are requested before its window reports its paths.
+  if (incoming?.tab.path) state.docs.add(incoming.tab.path);
+  windows.set(id, state);
+  lastFocused = state;
+  win.on('focus', () => { lastFocused = state; });
 
-  if (settings.maximized === true) mainWindow.maximize();
+  if (first && settings.maximized === true) win.maximize();
 
-  mainWindow.loadFile(path.join(__dirname, 'src', 'index.html'));
+  win.loadFile(path.join(__dirname, 'src', 'index.html'));
 
   // tabs:open sent before the page loads is dropped (the renderer has not
   // registered its listener yet), so queued paths are flushed once it has.
-  mainWindow.webContents.on('did-start-loading', () => { rendererReady = false; });
-  mainWindow.webContents.on('did-finish-load', () => {
-    rendererReady = true;
-    pendingOpenPaths.splice(0).forEach(pushOpen);
+  contents.on('did-start-loading', () => { state.ready = false; });
+  contents.on('did-finish-load', () => {
+    state.ready = true;
+    if (state.incoming) contents.send('tab:adopt', state.incoming.tab);
+    state.pending.splice(0).forEach((p) => pushOpen(state, p));
   });
 
   // Open external links in the system browser instead of replacing the app.
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+  contents.setWindowOpenHandler(({ url }) => {
     openExternalUrl(url);
     return { action: 'deny' };
   });
-  mainWindow.webContents.on('will-navigate', (event, url) => {
-    if (url !== mainWindow.webContents.getURL()) {
+  contents.on('will-navigate', (event, url) => {
+    if (url !== contents.getURL()) {
       event.preventDefault();
       openExternalUrl(url);
     }
@@ -160,31 +211,41 @@ function createWindow() {
 
   // A dead renderer leaves a blank window with the user's tabs gone. Say why
   // instead of failing silently, then reload so the window is usable again.
-  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+  contents.on('render-process-gone', (_event, details) => {
     console.error('render-process-gone:', details);
+    settleWindow(state, false);
+    finishIncoming(state, false);
     dialog.showErrorBox('SMR stopped unexpectedly', `The window's process exited (${details.reason}). SMR will reload it; unsaved changes in open tabs are lost.`);
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.reload();
+    if (!win.isDestroyed()) win.reload();
   });
 
   // Intercept close when tabs are unsaved. dirtyCount (mirrored from the renderer
   // via app:dirty) lets us decide synchronously whether to intercept at all; the
   // renderer then drives the Save All / Don't Save / Cancel flow and calls back
   // via app:force-quit so it can reuse the same save logic the tabs already use.
-  mainWindow.on('close', (event) => {
-    saveWindowState(); // first, so a cancelled or intercepted close still records it
-    if (forceClose || dirtyCount === 0) return;
+  win.on('close', (event) => {
+    saveWindowState(win); // first, so a cancelled or intercepted close still records it
+    if (state.forceClose || state.dirtyCount === 0) return;
     event.preventDefault();
-    if (mainWindow) mainWindow.webContents.send('app:quit-requested');
+    contents.send('app:quit-requested');
   });
 
-  mainWindow.on('closed', () => {
-    stopAllWatching();
-    openDocs.clear();
-    mainWindow = null;
-    rendererReady = false;
-    dirtyCount = 0; // the tabs went with the window; a stale count would block a later install
-    pendingInstall = false;
+  win.on('closed', () => {
+    windows.delete(id);
+    if (lastFocused === state) lastFocused = null;
+    settleWindow(state, true);
+    finishIncoming(state, false);
+    syncWatchers();
   });
+  return state;
+}
+
+// Tell the window a moved tab came from whether it arrived. Only then does that window
+// drop its copy, so a failure here can't lose unsaved text.
+function finishIncoming(state, ok) {
+  const incoming = state.incoming;
+  state.incoming = null;
+  if (incoming) incoming.done(ok);
 }
 
 // --- Reading -------------------------------------------------------------
@@ -192,7 +253,7 @@ function createWindow() {
 // Read a file for display in a tab. The md-only rule is enforced here so every
 // entry point (dialog, drag-drop, launch arg, recent docs) is covered, not just
 // the open dialog's filter.
-function readForTab(filePath) {
+function readForTab(state, filePath) {
   if (!isMarkdown(filePath)) {
     return { error: `Not a Markdown file: ${path.basename(filePath)}` };
   }
@@ -204,33 +265,32 @@ function readForTab(filePath) {
     app.addRecentDocument(abs);
     // The renderer's watch:set arrives separately and can land after its first
     // image request, so the doc is registered here as well, where it is handed out.
-    openDocs.add(abs);
+    state.docs.add(abs);
     return { path: abs, name: path.basename(abs), content };
   } catch (err) {
     return { error: err.message };
   }
 }
 
-function pushOpen(filePath) {
-  const r = readForTab(filePath);
+function pushOpen(state, filePath) {
+  const r = readForTab(state, filePath);
   if (r.error) {
     dialog.showErrorBox('Could not open file', `${filePath}\n\n${r.error}`);
     return;
   }
-  if (mainWindow) mainWindow.webContents.send('tabs:open', [r]);
+  if (!state.win.isDestroyed()) state.win.webContents.send('tabs:open', [r]);
 }
 
-// Open files now if the window can take them, otherwise queue them for the
-// did-finish-load flush. On macOS the app can outlive its last window, so a
-// request that arrives then also has to bring a window back.
+// Open files as tabs in the window the user was last in, or queue them for its
+// did-finish-load flush. On macOS the app can outlive its last window, so a request
+// that arrives then also has to bring a window back.
 function openPaths(paths) {
   if (paths.length === 0) return;
-  if (mainWindow && rendererReady) {
-    paths.forEach(pushOpen);
-    return;
-  }
-  pendingOpenPaths.push(...paths);
-  if (!mainWindow && app.isReady()) createWindow();
+  const state = currentState();
+  if (state?.ready) paths.forEach((p) => pushOpen(state, p));
+  else if (state) state.pending.push(...paths);
+  else if (app.isReady()) createWindow({ paths });
+  else launchPaths.push(...paths);
 }
 
 // --- Watching ------------------------------------------------------------
@@ -248,8 +308,11 @@ function stopWatching(filePath) {
   }
 }
 
-function stopAllWatching() {
-  for (const filePath of [...watchers.keys()]) stopWatching(filePath);
+// Send a file event to every window that has the file open.
+function notifyDocWindows(filePath, channel, payload) {
+  for (const { win, docs } of windows.values()) {
+    if (docs.has(filePath) && !win.isDestroyed()) win.webContents.send(channel, payload);
+  }
 }
 
 const WATCH_DEBOUNCE_MS = 120;
@@ -273,12 +336,12 @@ function scheduleCheck(filePath, eventType, delay, attempt) {
       // Gone for good: drop the stale watcher and tell the renderer so the tab
       // can say so. A later save re-arms watching through watch:set.
       stopWatching(filePath);
-      if (mainWindow) mainWindow.webContents.send('file:gone', { path: filePath });
+      notifyDocWindows(filePath, 'file:gone', { path: filePath });
       return;
     }
     try {
       const content = fs.readFileSync(filePath, 'utf8');
-      if (mainWindow) mainWindow.webContents.send('file:changed', { path: filePath, content });
+      notifyDocWindows(filePath, 'file:changed', { path: filePath, content });
     } catch (_) { /* transient read error during save; ignore */ }
     // Atomic saves replace the inode, and a file that vanished and came back is a
     // new one, so in both cases the original watch is now stale.
@@ -325,11 +388,10 @@ function startWatching(filePath) {
   }
 }
 
-// Reconcile the watcher set to exactly the paths the renderer has open.
-function setWatched(paths) {
-  const wanted = new Set(paths.filter((p) => typeof p === 'string' && p && isMarkdown(p)));
-  openDocs.clear();
-  wanted.forEach((p) => openDocs.add(p));
+// Reconcile the watchers to the files open across all windows. Two windows can have the
+// same file open, so one of them closing it must not stop the other's updates.
+function syncWatchers() {
+  const wanted = new Set([...windows.values()].flatMap((s) => [...s.docs]));
   for (const filePath of [...watchers.keys()]) {
     if (!wanted.has(filePath)) stopWatching(filePath);
   }
@@ -350,13 +412,15 @@ function isInside(dir, target) {
   return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
+const isOpenDoc = (doc) => [...windows.values()].some((s) => s.docs.has(doc));
+
 // Map an smr-doc request to an image file on disk, or null if it must be refused.
-// `doc` has to be a document the renderer has open and `rel` is the src exactly as
+// `doc` has to be a document some window has open and `rel` is the src exactly as
 // written in the Markdown, so it is still percent-encoded and may carry a query or
 // fragment. Containment is decided on the resolved string before any fs access, so
 // a //host/share reference never makes the OS reach out.
 function resolveDocAsset(doc, rel) {
-  if (typeof doc !== 'string' || typeof rel !== 'string' || !openDocs.has(doc)) return null;
+  if (typeof doc !== 'string' || typeof rel !== 'string' || !isOpenDoc(doc)) return null;
   let decoded;
   try {
     decoded = decodeURIComponent(rel.replace(/[?#][\s\S]*$/, ''));
@@ -393,29 +457,53 @@ async function handleDocAsset(request) {
 // Electron 43+ opens dialogs in Downloads unless defaultPath is set, so the last folder is kept here.
 let lastDialogDir;
 
-ipcMain.handle('dialog:open', async () => {
-  if (!mainWindow) return { files: [] };
-  const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+async function chooseFiles(win) {
+  const options = {
     title: 'Open Markdown File',
     defaultPath: lastDialogDir,
     properties: ['openFile', 'multiSelections'],
     filters: FILE_FILTERS
-  });
-  if (canceled) return { files: [] };
+  };
+  const { canceled, filePaths } = await (win ? dialog.showOpenDialog(win, options) : dialog.showOpenDialog(options));
+  if (canceled || filePaths.length === 0) return [];
   lastDialogDir = path.dirname(filePaths[0]);
+  return filePaths;
+}
+
+ipcMain.handle('dialog:open', async (evt) => {
+  const state = stateOf(evt);
+  if (!state) return { files: [] };
   const files = [];
-  for (const p of filePaths) {
-    const r = readForTab(p);
+  for (const p of await chooseFiles(state.win)) {
+    const r = readForTab(state, p);
     if (r.error) dialog.showErrorBox('Could not open file', `${p}\n\n${r.error}`);
     else files.push(r);
   }
   return { files };
 });
 
+async function openInNewWindow() {
+  const paths = await chooseFiles(currentState()?.win);
+  if (paths.length > 0) createWindow({ paths });
+}
+
+// Move a tab into a window of its own. The renderer sends the tab's full state, unsaved
+// text included, and drops its copy only if this resolves true.
+ipcMain.handle('tab:detach', (_evt, { tab, atCursor } = {}) => {
+  if (!tab || typeof tab.text !== 'string' || typeof tab.saved !== 'string' || typeof tab.name !== 'string') return false;
+  if (tab.path !== null && !isMarkdown(tab.path)) return false;
+  return new Promise((done) => { createWindow({ incoming: { tab, done }, atCursor: atCursor === true }); });
+});
+
+ipcMain.on('tab:adopted', (evt) => {
+  const state = stateOf(evt);
+  if (state) finishIncoming(state, true);
+});
+
 // Drag-and-drop hands us a path; we centralize read + the md-only check here.
-ipcMain.handle('file:open-path', (_evt, filePath) => {
+ipcMain.handle('file:open-path', (evt, filePath) => {
   if (typeof filePath !== 'string' || !filePath) return { error: 'Invalid path' };
-  const r = readForTab(filePath);
+  const r = readForTab(stateOf(evt), filePath);
   if (r.error) dialog.showErrorBox('Could not open file', `${filePath}\n\n${r.error}`);
   return r;
 });
@@ -425,7 +513,7 @@ ipcMain.handle('file:open-path', (_evt, filePath) => {
 // md-only rule and the payload shape are the same as every other way of opening a
 // file. Failures get the same dialog as a bad drop, since a dead link that does
 // nothing looks like a broken button.
-ipcMain.handle('file:open-relative', (_evt, req) => {
+ipcMain.handle('file:open-relative', (evt, req) => {
   const { docPath, href } = req || {};
   if (typeof docPath !== 'string' || !path.isAbsolute(docPath) || typeof href !== 'string') {
     return { error: 'Invalid link' };
@@ -445,7 +533,7 @@ ipcMain.handle('file:open-relative', (_evt, req) => {
   const abs = path.resolve(path.dirname(docPath), target);
   if (!isMarkdown(abs)) return fail(`Not a Markdown file: ${path.basename(abs)}`);
   if (!fs.existsSync(abs)) return fail(`File not found: ${abs}`);
-  const r = readForTab(abs);
+  const r = readForTab(stateOf(evt), abs);
   if (r.error) return fail(r.error);
   return r;
 });
@@ -472,10 +560,11 @@ ipcMain.handle('file:save', (_evt, { path: filePath, content }) => {
   }
 });
 
-ipcMain.handle('dialog:save', async (_evt, { content, name }) => {
-  if (!mainWindow) return { canceled: true };
+ipcMain.handle('dialog:save', async (evt, { content, name }) => {
+  const state = stateOf(evt);
+  if (!state) return { canceled: true };
   const fileName = name || 'Untitled.md';
-  const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+  const { canceled, filePath } = await dialog.showSaveDialog(state.win, {
     title: 'Save Markdown File',
     defaultPath: path.isAbsolute(fileName) ? fileName : path.join(lastDialogDir || '', fileName),
     filters: FILE_FILTERS
@@ -487,7 +576,7 @@ ipcMain.handle('dialog:save', async (_evt, { content, name }) => {
   try {
     fs.writeFileSync(out, content, 'utf8');
     app.addRecentDocument(out);
-    openDocs.add(out); // the tab re-renders with this path before watch:set lands
+    state.docs.add(out); // the tab re-renders with this path before watch:set lands
     return { path: out, name: path.basename(out) };
   } catch (err) {
     dialog.showErrorBox('Could not save file', `${out}\n\n${err.message}`);
@@ -495,16 +584,22 @@ ipcMain.handle('dialog:save', async (_evt, { content, name }) => {
   }
 });
 
-ipcMain.handle('watch:set', (_evt, paths) => {
-  setWatched(Array.isArray(paths) ? paths : []);
+// The renderer reports every path it has open whenever that set changes.
+ipcMain.handle('watch:set', (evt, paths) => {
+  const state = stateOf(evt);
+  if (!state) return;
+  // A moved tab is registered before its page knows about it; keep it until it lands.
+  const incoming = state.incoming?.tab.path;
+  state.docs = new Set((Array.isArray(paths) ? paths : []).concat(incoming || []).filter((p) => typeof p === 'string' && p && isMarkdown(p)));
+  syncWatchers();
 });
 
 // Both unsaved-changes prompts list their buttons in this order (Save, Don't Save,
 // Cancel); the clicked index is mapped to the name the renderer switches on.
 const CHOICES = ['save', 'discard', 'cancel'];
 
-ipcMain.handle('dialog:confirm-close', async (_evt, name) => {
-  const { response } = await dialog.showMessageBox(mainWindow, {
+ipcMain.handle('dialog:confirm-close', async (evt, name) => {
+  const { response } = await showMessageBox(stateOf(evt)?.win, {
     type: 'warning',
     buttons: ['Save', "Don't Save", 'Cancel'],
     defaultId: 0,
@@ -517,9 +612,8 @@ ipcMain.handle('dialog:confirm-close', async (_evt, name) => {
 
 // Reload throws away the tab's unsaved edits, so Cancel is the default and the Esc
 // answer. The renderer used window.confirm, which blocks the whole page.
-ipcMain.handle('dialog:confirm-reload', async (_evt, name) => {
-  if (!mainWindow) return false;
-  const { response } = await dialog.showMessageBox(mainWindow, {
+ipcMain.handle('dialog:confirm-reload', async (evt, name) => {
+  const { response } = await showMessageBox(stateOf(evt)?.win, {
     type: 'warning',
     buttons: ['Reload', 'Cancel'],
     defaultId: 1,
@@ -530,14 +624,14 @@ ipcMain.handle('dialog:confirm-reload', async (_evt, name) => {
   return response === 0;
 });
 
-ipcMain.handle('dialog:confirm-quit', async (_evt, n) => {
-  const { response } = await dialog.showMessageBox(mainWindow, {
+ipcMain.handle('dialog:confirm-quit', async (evt, n) => {
+  const { response } = await showMessageBox(stateOf(evt)?.win, {
     type: 'warning',
     buttons: ['Save All', "Don't Save", 'Cancel'],
     defaultId: 0,
     cancelId: 2,
     message: 'You have unsaved changes.',
-    detail: `${n} file(s) have unsaved changes. Save before quitting?`
+    detail: `${n} file(s) have unsaved changes. Save before closing?`
   });
   return CHOICES[response];
 });
@@ -566,38 +660,78 @@ const RENDERER_SETTINGS = {
   theme: (v) => v === 'light' || v === 'dark'
 };
 
-ipcMain.handle('settings:set', (_evt, partial) => {
+ipcMain.handle('settings:set', (evt, partial) => {
   if (!partial || typeof partial !== 'object' || Array.isArray(partial)) return;
   const accepted = {};
   for (const [key, value] of Object.entries(partial)) {
     if (Object.hasOwn(RENDERER_SETTINGS, key) && RENDERER_SETTINGS[key](value)) accepted[key] = value;
   }
-  if (Object.keys(accepted).length > 0) writeSettings(accepted);
-});
-
-ipcMain.on('app:dirty', (_evt, n) => {
-  dirtyCount = Number(n) || 0;
-});
-
-// The renderer has finished its save/discard decision and wants to quit. Setting
-// forceClose makes the close handler above fall through on the re-close. If the
-// quit was started by "Restart Now", this is also the point where it is safe to
-// hand over to the installer.
-ipcMain.on('app:force-quit', () => {
-  forceClose = true;
-  if (pendingInstall) {
-    pendingInstall = false;
-    autoUpdater.quitAndInstall();
-  } else if (mainWindow) {
-    mainWindow.close();
+  if (Object.keys(accepted).length === 0) return;
+  writeSettings(accepted);
+  for (const [id, { win }] of windows) {
+    if (id !== evt.sender.id && !win.isDestroyed()) win.webContents.send('settings:changed', accepted);
   }
 });
 
-// The user cancelled the Save All / Don't Save / Cancel prompt, or a save failed.
-// Drop the pending install so a later ordinary quit does not trigger it.
-ipcMain.on('app:quit-cancelled', () => {
-  pendingInstall = false;
+ipcMain.on('app:dirty', (evt, n) => {
+  const state = stateOf(evt);
+  if (state) state.dirtyCount = Number(n) || 0;
 });
+
+// The renderer has finished its save/discard decision and its window may go. During a
+// quit the other windows still have to be asked, so the answer goes back to that flow;
+// otherwise setting forceClose makes the close handler fall through on the re-close.
+ipcMain.on('app:force-quit', (evt) => {
+  const state = stateOf(evt);
+  if (!state) return;
+  if (state.settle) {
+    settleWindow(state, true);
+    return;
+  }
+  state.forceClose = true;
+  state.win.close();
+});
+
+// The user cancelled the Save All / Don't Save / Cancel prompt, or a save failed.
+ipcMain.on('app:quit-cancelled', (evt) => {
+  const state = stateOf(evt);
+  if (state) settleWindow(state, false);
+});
+
+function settleWindow(state, ok) {
+  const settle = state.settle;
+  state.settle = null;
+  if (settle) settle(ok);
+}
+
+const hasUnsettledWork = () => [...windows.values()].some((s) => s.dirtyCount > 0 && !s.forceClose);
+
+// Ask about unsaved work one window at a time, then call `proceed`. Nothing closes until
+// every window has answered, and a cancel in any of them leaves them all open.
+let settling = false;
+async function settleAllThen(proceed) {
+  if (settling) return;
+  settling = true;
+  try {
+    for (const state of [...windows.values()]) {
+      if (state.dirtyCount === 0 || state.win.isDestroyed()) continue;
+      if (state.win.isMinimized()) state.win.restore();
+      state.win.focus();
+      const ok = await new Promise((resolve) => {
+        state.settle = resolve;
+        state.win.webContents.send('app:quit-requested');
+      });
+      if (!ok) {
+        windows.forEach((s) => { s.forceClose = false; });
+        return;
+      }
+      state.forceClose = true;
+    }
+  } finally {
+    settling = false;
+  }
+  proceed();
+}
 
 // --- Auto-update -----------------------------------------------------------
 
@@ -650,7 +784,7 @@ function initAutoUpdater() {
       // to restart. Only say something now if the user explicitly asked, and
       // leave manualUpdateCheck set so a failed download is reported too.
       if (manualUpdateCheck) {
-        dialog.showMessageBox(mainWindow, {
+        showMessageBox(currentState()?.win, {
           type: 'info',
           message: `SMR ${info.version} found`,
           detail: "Downloading in the background. You'll be prompted to restart once it's ready."
@@ -660,7 +794,7 @@ function initAutoUpdater() {
       // A version the user chose to skip stays quiet on automatic checks; a manual
       // check always shows it. Read fresh so a skip made earlier this run counts.
       if (!manualUpdateCheck && info.version === readSettings().skippedVersion) return;
-      dialog.showMessageBox(mainWindow, {
+      showMessageBox(currentState()?.win, {
         type: 'info',
         message: `SMR ${info.version} is available`,
         detail: "Auto-install isn't supported on this platform yet. Download it from GitHub?",
@@ -677,7 +811,7 @@ function initAutoUpdater() {
 
   autoUpdater.on('update-not-available', () => {
     if (manualUpdateCheck) {
-      dialog.showMessageBox(mainWindow, {
+      showMessageBox(currentState()?.win, {
         type: 'info',
         message: "You're up to date",
         detail: `SMR ${app.getVersion()} is the latest version.`
@@ -694,7 +828,7 @@ function initAutoUpdater() {
 
   autoUpdater.on('update-downloaded', (info) => {
     manualUpdateCheck = false;
-    dialog.showMessageBox(mainWindow, {
+    showMessageBox(currentState()?.win, {
       type: 'info',
       message: `SMR ${info.version} is ready to install`,
       // deb/rpm hand the install to dpkg/rpm, which needs root.
@@ -707,13 +841,8 @@ function initAutoUpdater() {
     }).then(({ response }) => {
       if (response !== 0) return;
       // quitAndInstall() launches the installer without giving the dirty-tab
-      // prompt a chance to run, so route through the renderer's quit flow first.
-      if (dirtyCount > 0 && mainWindow) {
-        pendingInstall = true;
-        mainWindow.webContents.send('app:quit-requested');
-      } else {
-        autoUpdater.quitAndInstall();
-      }
+      // prompts a chance to run, so settle every window first.
+      settleAllThen(() => autoUpdater.quitAndInstall());
     }).catch(() => {});
   });
 
@@ -728,12 +857,13 @@ function checkForUpdatesManually() {
 // --- Application menu ----------------------------------------------------
 
 function sendMenuAction(action) {
-  if (mainWindow) mainWindow.webContents.send('menu:action', action);
+  const state = currentState();
+  if (state) state.win.webContents.send('menu:action', action);
 }
 
 async function showAbout() {
   const mod = process.platform === 'darwin' ? 'Cmd' : 'Ctrl';
-  const { response } = await dialog.showMessageBox(mainWindow, {
+  const { response } = await showMessageBox(currentState()?.win, {
     type: 'info',
     title: 'About SMR',
     message: `SMR — Standalone Markdown Reader & Editor  (v${app.getVersion()})`,
@@ -758,7 +888,10 @@ function buildMenu() {
       label: 'File',
       submenu: [
         { label: 'New', accelerator: 'CmdOrCtrl+N', click: () => sendMenuAction('new') },
+        { label: 'New Window', accelerator: 'CmdOrCtrl+Shift+N', click: () => createWindow() },
         { label: 'Open…', accelerator: 'CmdOrCtrl+O', click: () => sendMenuAction('open') },
+        { label: 'Open in New Window…', accelerator: 'CmdOrCtrl+Shift+O', click: openInNewWindow },
+        { label: 'Move Tab to New Window', click: () => sendMenuAction('detach-tab') },
         { type: 'separator' },
         { label: 'Save', accelerator: 'CmdOrCtrl+S', click: () => sendMenuAction('save') },
         { label: 'Save As…', accelerator: 'CmdOrCtrl+Shift+S', click: () => sendMenuAction('save-as') },
@@ -825,19 +958,36 @@ function buildMenu() {
 
 // --- App lifecycle -------------------------------------------------------
 
-// One running SMR owns the window and every watcher. A second launch (opening
-// another .md from the file manager, `smr b.md`) hands its files to that instance
-// through 'second-instance' and exits instead of opening a competing window.
+// One running SMR owns every window and watcher. A second launch hands over to it
+// through 'second-instance' and exits: files (another .md from the file manager,
+// `smr b.md`) open as tabs in the current window, and a bare launch opens a new window.
 const gotInstanceLock = app.requestSingleInstanceLock();
 if (!gotInstanceLock) app.quit();
 
 app.on('second-instance', (_event, argv, cwd) => {
-  if (mainWindow) {
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.focus();
-  }
   // cwd is the second process's directory, which is what its relative args mean.
-  openPaths(markdownArgs(argv, cwd));
+  const paths = markdownArgs(argv, cwd);
+  if (!app.isReady()) { // still starting: the first window will take them
+    launchPaths.push(...paths);
+    return;
+  }
+  if (paths.length === 0) {
+    createWindow();
+    return;
+  }
+  const win = currentState()?.win;
+  if (win) {
+    if (win.isMinimized()) win.restore();
+    win.focus();
+  }
+  openPaths(paths);
+});
+
+// Quitting closes every window, so all their unsaved work is settled before any goes.
+app.on('before-quit', (event) => {
+  if (!hasUnsettledWork()) return;
+  event.preventDefault();
+  settleAllThen(() => app.quit());
 });
 
 app.whenReady().then(() => {
@@ -845,12 +995,9 @@ app.whenReady().then(() => {
   protocol.handle('smr-doc', handleDocAsset);
   buildMenu();
 
-  // Files named on the command line open once the renderer is ready. Queued
-  // ahead of createWindow() so they join any paths open-file already collected on
-  // a Finder launch and everything opens from one window.
-  pendingOpenPaths.push(...markdownArgs(process.argv, process.cwd()));
-
-  createWindow();
+  // Files named on the command line join any paths open-file already collected on a
+  // Finder launch, so everything opens from one window.
+  createWindow({ paths: [...launchPaths.splice(0), ...markdownArgs(process.argv, process.cwd())] });
   initAutoUpdater();
 
   app.on('activate', () => {
@@ -864,14 +1011,12 @@ app.whenReady().then(() => {
 
 // macOS: open file from Finder / file association. On a Finder launch this fires
 // before 'ready', so the path is queued; the single whenReady handler above
-// creates the window and opens it. Creating a window here too gave two windows,
-// and closing the orphan nulled mainWindow and stopped every watcher.
+// creates the window and opens it. Creating a window here too would give two.
 app.on('open-file', (event, filePath) => {
   event.preventDefault();
   openPaths([filePath]);
 });
 
 app.on('window-all-closed', () => {
-  stopAllWatching();
   if (process.platform !== 'darwin') app.quit();
 });

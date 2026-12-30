@@ -541,7 +541,14 @@ async function closeTab(id) {
       if (!ok) return; // save dialog cancelled or write failed → keep the tab open
     }
   }
-  const idx = tabs.findIndex((t) => t.id === id);
+  removeTab(tab);
+}
+
+// Take a tab out of this window without asking about unsaved edits.
+function removeTab(tab) {
+  const idx = tabs.indexOf(tab);
+  if (idx < 0) return;
+  const { id } = tab;
   const wasActive = activeId === id;
   tab.el.remove();
   tabs = tabs.filter((t) => t.id !== id);
@@ -552,6 +559,106 @@ async function closeTab(id) {
   activeId = null;
   if (next) switchTab(next.id);
   else showEmpty();
+}
+
+// --- Moving a tab to its own window ----------------------------------------
+// The tab's whole state goes along, unsaved text included, except its undo history,
+// which belongs to the textarea and can't be handed over.
+async function detachTab(tab, atCursor) {
+  if (tabs.length < 2 || tab.detaching) return; // a window's only tab already has its own
+  tab.detaching = true;
+  if (tab.id === activeId) settleView(tab);
+  tab.el.readOnly = true; // an edit made during the hand-over would be lost
+  const { path, name, saved, bom, eol, conflict, missing, view } = tab;
+  const { value: text, selectionStart, selectionEnd } = tab.el;
+  let moved = false;
+  try {
+    moved = await window.md.detachTab({ path, name, saved, bom, eol, conflict, missing, view, text, selectionStart, selectionEnd }, atCursor);
+  } catch (err) {
+    console.error('moving tab failed:', err);
+  }
+  tab.detaching = false;
+  tab.el.readOnly = false;
+  if (moved) removeTab(tab);
+}
+
+function adoptTab(data) {
+  const { path, name, saved, bom, eol, conflict, missing, view } = data;
+  const tab = makeTab({ path, name });
+  Object.assign(tab, { saved, bom, eol, conflict, missing, view });
+  tab.el.value = data.text;
+  tab.el.setSelectionRange(data.selectionStart, data.selectionEnd);
+  // Keep the next new file here from taking the same Untitled number.
+  const untitled = path ? null : /^Untitled-(\d+)$/.exec(name);
+  if (untitled) untitledCount = Math.max(untitledCount, Number(untitled[1]));
+  afterTabsChange();
+  switchTab(tab.id);
+  window.md.tabAdopted();
+}
+
+const DRAG_START_PX = 5;  // movement before a press on a tab counts as a drag
+const TEAR_OFF_PX = 40;   // distance from the tab strip at which letting go tears it off
+
+// Drag a tab clear of the strip to give it its own window. Pointer capture keeps the
+// drag alive outside this window. The strip takes the capture, not the tab, because
+// renderTabBar() replaces the tab elements.
+function initTabDrag() {
+  let drag = null; // { tab, id, x, y, ghost }
+
+  const isTornOff = (e) => {
+    const r = elTabs.getBoundingClientRect();
+    return e.clientY > r.bottom + TEAR_OFF_PX || e.clientY < r.top - TEAR_OFF_PX
+      || e.clientX < 0 || e.clientX > window.innerWidth;
+  };
+
+  const end = () => {
+    if (!drag) return;
+    const { id, ghost } = drag;
+    drag = null; // first: releasing the capture fires lostpointercapture, which lands here
+    ghost?.remove();
+    document.body.classList.remove('tab-dragging');
+    if (elTabs.hasPointerCapture(id)) elTabs.releasePointerCapture(id);
+  };
+
+  elTabs.addEventListener('pointerdown', (e) => {
+    const el = e.target.closest('.tab');
+    if (e.button !== 0 || !el || e.target.closest('.tab-close') || tabs.length < 2) return;
+    const tab = tabs.find((t) => String(t.id) === el.dataset.id);
+    if (tab) drag = { tab, id: e.pointerId, x: e.clientX, y: e.clientY, ghost: null };
+  });
+  // On the window, since a quick flick can leave the strip before the first move event.
+  window.addEventListener('pointermove', (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    if (!drag.ghost) {
+      if (!(e.buttons & 1)) { end(); return; } // released where we couldn't see it
+      if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < DRAG_START_PX) return;
+      elTabs.setPointerCapture(e.pointerId);
+      drag.ghost = document.createElement('div');
+      drag.ghost.className = 'tab-ghost';
+      document.body.append(drag.ghost);
+      document.body.classList.add('tab-dragging');
+    }
+    const torn = isTornOff(e);
+    drag.ghost.textContent = torn ? `${drag.tab.name} (new window)` : drag.tab.name;
+    drag.ghost.classList.toggle('torn', torn);
+    drag.ghost.style.left = `${e.clientX + 12}px`;
+    drag.ghost.style.top = `${e.clientY + 12}px`;
+  });
+  window.addEventListener('pointerup', (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const { tab, ghost } = drag;
+    const tearOff = ghost && isTornOff(e);
+    end();
+    if (tearOff && tabs.includes(tab)) detachTab(tab, true);
+  });
+  window.addEventListener('pointercancel', end);
+  elTabs.addEventListener('lostpointercapture', end);
+  window.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || !drag?.ghost) return;
+    e.preventDefault();
+    e.stopPropagation();
+    end();
+  }, true);
 }
 
 function switchTab(id) {
@@ -826,7 +933,18 @@ function syncDirty() {
 
 // Main intercepted a window close because tabs are unsaved. Offer one Save All /
 // Don't Save / Cancel choice, reuse the per-tab save path, then let main proceed.
+let quitPrompt = false; // a quit can arrive while this window's own close is still asking
 async function handleQuitRequested() {
+  if (quitPrompt) return;
+  quitPrompt = true;
+  try {
+    await settleUnsaved();
+  } finally {
+    quitPrompt = false;
+  }
+}
+
+async function settleUnsaved() {
   const dirty = tabs.filter(isDirty);
   if (dirty.length === 0) { window.md.forceQuit(); return; }
   const choice = await window.md.confirmQuit(dirty.length);
@@ -996,7 +1114,9 @@ initGutterKeys(gutterSplit, (dir) => setSplitPos(currentSplitFraction() + dir * 
 // is wrapped in a <kbd> chip.
 const SHORTCUTS = [
   ['New file', 'MOD+N'],
+  ['New window', 'MOD+Shift+N'],
   ['Open file', 'MOD+O'],
+  ['Open in new window', 'MOD+Shift+O'],
   ['Save', 'MOD+S'],
   ['Save As', 'MOD+Shift+S'],
   ['Reload from disk', 'MOD+R'],
@@ -1098,6 +1218,8 @@ window.addEventListener('drop', async (e) => {
 
 // --- Wire up IPC + controls ------------------------------------------------
 window.md.onOpenTabs((list) => { (list || []).forEach(openFile); });
+window.md.onAdoptTab(adoptTab);
+window.md.onSettingsChanged((changed) => { if (changed.theme) applyTheme(changed.theme, false); });
 window.md.onFileChanged(onFileChanged);
 window.md.onFileGone(onFileGone);
 window.md.onQuitRequested(handleQuitRequested);
@@ -1109,6 +1231,7 @@ window.md.onMenuAction((action) => {
     case 'save-as': saveActiveAs(); break;
     case 'reload': reloadActive(); break;
     case 'close-tab': if (activeId) closeTab(activeId); break;
+    case 'detach-tab': if (activeId) detachTab(getActiveTab(), false); break;
     case 'next-tab': cycleTab(1); break;
     case 'prev-tab': cycleTab(-1); break;
     case 'toggle-theme': toggleTheme(); break;
@@ -1120,6 +1243,7 @@ window.md.onMenuAction((action) => {
   }
 });
 
+initTabDrag();
 btnTheme.addEventListener('click', toggleTheme);
 btnRemote.addEventListener('click', toggleRemoteImages);
 btnToc.addEventListener('click', toggleToc);

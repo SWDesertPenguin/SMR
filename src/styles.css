@@ -296,6 +296,18 @@ body.resizing * { cursor: col-resize !important; user-select: none !important; }
   tab-size: 2;
 }
 
+/* Off-screen copy of the editor's text used to measure where its lines fall. It must
+   wrap exactly as the textarea does, so it shares .editor and only adds what a
+   textarea has built in. Its width is set to the textarea's from renderer.js. */
+.editor-mirror {
+  inset: 0 auto auto 0;
+  height: auto;
+  visibility: hidden;
+  pointer-events: none;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+
 #preview-pane {
   flex: 1;
   min-width: 0;

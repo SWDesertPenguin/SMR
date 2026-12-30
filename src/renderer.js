@@ -15,6 +15,7 @@ import { assignLines, monotonicPoints, interpolate, syncedScrollTop, clampTocWid
 // --- DOM handles -----------------------------------------------------------
 const elContent = document.getElementById('content');
 const elFilename = document.getElementById('filename');
+const elToc = document.getElementById('toc');
 const elTocList = document.getElementById('toc-list');
 const elPreview = document.getElementById('preview-pane');
 const elEditors = document.getElementById('editors');
@@ -189,18 +190,20 @@ function renderPreview(tab) {
   assignHeadingIds();
   highlightCodeBlocks();
   buildToc();
-  observeHeadings();
   tab.previewStale = false;
   previewPoints = null;
   applyView(tab);
 }
 
-// Render the active tab's preview if it is on screen; in editor-only layout the
-// pane is hidden, so just remember it is out of date for when it comes back.
+// Render the active tab's preview if anything on screen depends on it. Editor-only
+// layout hides the pane but the contents list is still built from it; with that hidden
+// too, just remember it is out of date for when either comes back.
+const previewNeeded = () => currentLayout !== 'editor' || !document.body.classList.contains('toc-hidden');
+
 function refreshPreview(tab) {
   if (!tab) return;
-  if (currentLayout === 'editor') tab.previewStale = true;
-  else renderPreview(tab);
+  if (previewNeeded()) renderPreview(tab);
+  else tab.previewStale = true;
 }
 
 function assignHeadingIds() {
@@ -225,6 +228,7 @@ function highlightCodeBlocks() {
 
 function buildToc() {
   elTocList.innerHTML = '';
+  tocEntries = [];
   const headings = elContent.querySelectorAll(HEADINGS);
   if (headings.length === 0) {
     elTocList.innerHTML = '<li class="toc-empty">No headings</li>';
@@ -238,8 +242,9 @@ function buildToc() {
     a.href = `#${h.id}`;
     a.addEventListener('click', (e) => {
       e.preventDefault();
-      h.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
+      goToHeading(h);
     });
+    tocEntries.push({ h, a });
     li.appendChild(a);
     elTocList.appendChild(li);
   });
@@ -249,23 +254,55 @@ function buildToc() {
 // on each call so a change to that setting applies without a reload.
 const scrollBehavior = () => (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth');
 
-// Highlight the active TOC entry while scrolling the preview.
-const tocObserver = new IntersectionObserver(
-  (entries) => {
-    entries.forEach((entry) => {
-      if (!entry.isIntersecting) return;
-      const id = entry.target.id;
-      elTocList.querySelectorAll('a').forEach((a) => {
-        a.classList.toggle('active', a.getAttribute('href') === `#${id}`);
-      });
-    });
-  },
-  { root: elPreview, rootMargin: '0px 0px -75% 0px', threshold: 0 }
-);
+// Headings and their links in the contents list, in document order.
+let tocEntries = [];
+let tocActive = null; // the heading id last marked, so the list only moves when it changes
 
-function observeHeadings() {
-  tocObserver.disconnect();
-  elContent.querySelectorAll(HEADINGS).forEach((h) => tocObserver.observe(h));
+const TOC_EDGE_PX = 32; // a heading this close to the top of the view counts as reached
+
+function goToHeading(h) {
+  const tab = getActiveTab();
+  if (currentLayout !== 'editor') {
+    h.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
+  } else if (tab && h.dataset.line) {
+    tab.view = { lead: 'editor', line: Number(h.dataset.line) };
+    applyView(tab);
+  }
+}
+
+// Index of the heading the view is in: the last one at or above the top edge, the first
+// one before any is reached, and the last one once the pane is scrolled to its end.
+function currentHeading(tab) {
+  const pane = currentLayout === 'editor' ? tab.el : elPreview;
+  const max = pane.scrollHeight - pane.clientHeight;
+  if (max > 0 && pane.scrollTop >= max - 1) return tocEntries.length - 1;
+  let reached;
+  if (pane === elPreview) {
+    const edge = elPreview.getBoundingClientRect().top + TOC_EDGE_PX;
+    reached = ({ h }) => h.getBoundingClientRect().top <= edge;
+  } else {
+    const line = interpolate(getEditorPoints(tab), tab.el.scrollTop + TOC_EDGE_PX, 'y', 'line');
+    reached = ({ h }) => Number(h.dataset.line) <= line;
+  }
+  return Math.max(0, tocEntries.findLastIndex(reached));
+}
+
+// Mark the current heading in the contents list and, when it has changed, scroll the
+// list to show it. Otherwise the list is left where the user put it.
+function updateToc(tab) {
+  if (tocEntries.length === 0 || document.body.classList.contains('toc-hidden')) return;
+  const { h, a } = tocEntries[currentHeading(tab)];
+  if (!a.classList.contains('active')) {
+    elTocList.querySelector('a.active')?.classList.remove('active');
+    a.classList.add('active');
+  }
+  if (h.id === tocActive) return;
+  tocActive = h.id;
+  const list = elToc.getBoundingClientRect();
+  const link = a.getBoundingClientRect();
+  if (link.top < list.top || link.bottom > list.bottom) {
+    elToc.scrollTop += link.top - list.top - (list.height - link.height) / 2;
+  }
 }
 
 // In-document links (#fragment). Heading ids carry an "md-" prefix, so a plain
@@ -276,7 +313,7 @@ function scrollToFragment(fragment) {
   if (!frag) return;
   const target = elContent.querySelector(`#${CSS.escape(`md-${frag}`)}`)
     || elContent.querySelector(`#${CSS.escape(frag)}`);
-  if (target) target.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
+  if (target) goToHeading(target);
 }
 
 // A relative link to another Markdown file opens it as a tab. Untitled tabs have no
@@ -311,7 +348,7 @@ let renderTimer = null;
 function scheduleRender() {
   clearTimeout(renderTimer);
   renderTimer = null;
-  if (currentLayout === 'editor') {
+  if (!previewNeeded()) {
     const tab = getActiveTab();
     if (tab) tab.previewStale = true;
     return;
@@ -424,6 +461,7 @@ function applyView(tab) {
   const lead = paneVisible(tab.view.lead) ? tab.view.lead : currentLayout;
   scrollPaneToLine(tab, lead, tab.view.line);
   alignOther(tab, lead);
+  updateToc(tab);
 }
 
 function onPaneScroll(tab, pane) {
@@ -433,6 +471,7 @@ function onPaneScroll(tab, pane) {
   placedAt.set(el, el.scrollTop);
   noteView(tab, pane);
   alignOther(tab, pane);
+  updateToc(tab);
 }
 
 // Record a scroll whose event has not been delivered yet, before the panes change.
@@ -479,6 +518,7 @@ function makeTab({ path = null, name, content = '' }) {
     eol: detectEol(text),
     el: ta,
     view: { lead: 'editor', line: -1 }, // see "Scroll position and sync"; -1 is the very top
+    tocScroll: 0,
     previewStale: true,
     conflict: false,
     missing: false // the file was deleted on disk; set by main's file:gone
@@ -677,13 +717,17 @@ function initTabDrag() {
 function switchTab(id) {
   const tab = tabs.find((t) => t.id === id);
   if (!tab) return;
-  settleView(getActiveTab());
+  const from = getActiveTab();
+  settleView(from);
+  if (from) from.tocScroll = elToc.scrollTop;
 
   activeId = id;
   tabs.forEach((t) => { t.el.style.display = t.id === id ? 'block' : 'none'; });
 
   document.body.classList.remove('no-tabs');
   refreshPreview(tab);
+  elToc.scrollTop = tab.tocScroll;
+  tocActive = null; // another document: make sure its place shows in the list
   applyView(tab);
   updateActiveUi();
   renderTabBar();
@@ -1006,6 +1050,11 @@ function toggleRemoteImages() {
 function toggleToc() {
   document.body.classList.toggle('toc-hidden');
   localStorage.setItem('tocHidden', document.body.classList.contains('toc-hidden') ? '1' : '0');
+  const tab = getActiveTab();
+  if (!tab) return;
+  if (tab.previewStale && previewNeeded()) renderPreview(tab);
+  tocActive = null;
+  updateToc(tab);
 }
 
 // --- Preview width ---------------------------------------------------------

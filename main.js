@@ -675,7 +675,12 @@ ipcMain.handle('settings:set', (evt, partial) => {
 
 ipcMain.on('app:dirty', (evt, n) => {
   const state = stateOf(evt);
-  if (state) state.dirtyCount = Number(n) || 0;
+  if (!state) return;
+  const count = Number(n) || 0;
+  // An edit made after this window was settled, while a quit was still asking about
+  // another one, is new work and has to be asked about too.
+  if (count > state.dirtyCount) state.forceClose = false;
+  state.dirtyCount = count;
 });
 
 // The renderer has finished its save/discard decision and its window may go. During a
@@ -704,17 +709,17 @@ function settleWindow(state, ok) {
   if (settle) settle(ok);
 }
 
-const hasUnsettledWork = () => [...windows.values()].some((s) => s.dirtyCount > 0 && !s.forceClose);
+const nextUnsettled = () => [...windows.values()].find((s) => s.dirtyCount > 0 && !s.forceClose && !s.win.isDestroyed());
 
 // Ask about unsaved work one window at a time, then call `proceed`. Nothing closes until
-// every window has answered, and a cancel in any of them leaves them all open.
+// every window has answered, and a cancel in any of them leaves them all open. The
+// other windows stay editable meanwhile, so it keeps going until none has work left.
 let settling = false;
 async function settleAllThen(proceed) {
   if (settling) return;
   settling = true;
   try {
-    for (const state of [...windows.values()]) {
-      if (state.dirtyCount === 0 || state.win.isDestroyed()) continue;
+    for (let state = nextUnsettled(); state; state = nextUnsettled()) {
       if (state.win.isMinimized()) state.win.restore();
       state.win.focus();
       const ok = await new Promise((resolve) => {
@@ -985,7 +990,7 @@ app.on('second-instance', (_event, argv, cwd) => {
 
 // Quitting closes every window, so all their unsaved work is settled before any goes.
 app.on('before-quit', (event) => {
-  if (!hasUnsettledWork()) return;
+  if (!nextUnsettled()) return;
   event.preventDefault();
   settleAllThen(() => app.quit());
 });

@@ -309,13 +309,15 @@ elContent.addEventListener('click', (e) => {
 // Debounce live preview so fast typing doesn't re-parse on every keystroke.
 let renderTimer = null;
 function scheduleRender() {
-  if (renderTimer) clearTimeout(renderTimer);
+  clearTimeout(renderTimer);
+  renderTimer = null;
   if (currentLayout === 'editor') {
     const tab = getActiveTab();
     if (tab) tab.previewStale = true;
     return;
   }
   renderTimer = setTimeout(() => {
+    renderTimer = null;
     const tab = getActiveTab();
     if (!tab) return;
     // The edit may have added or removed lines above the viewport; the editor is where
@@ -448,7 +450,14 @@ const paneResizes = new ResizeObserver(() => {
 });
 [elContent, elPreview, elEditors].forEach((el) => paneResizes.observe(el));
 
-elPreview.addEventListener('scroll', () => onPaneScroll(getActiveTab(), 'preview'), { passive: true });
+// While a render is pending the text has changed since it was last measured, and
+// measuring a long file on every keystroke that scrolls would stall typing. The render
+// takes the editor's position itself.
+function onScrollEvent(tab, pane) {
+  if (!renderTimer) onPaneScroll(tab, pane);
+}
+
+elPreview.addEventListener('scroll', () => onScrollEvent(getActiveTab(), 'preview'), { passive: true });
 
 // --- Tab creation / lifecycle ----------------------------------------------
 function makeTab({ path = null, name, content = '' }) {
@@ -478,7 +487,7 @@ function makeTab({ path = null, name, content = '' }) {
   ta.addEventListener('input', () => onEdit(tab));
   ta.addEventListener('keydown', (e) => handleEditorKeys(e, tab));
   ta.addEventListener('blur', () => { tabPassThrough = false; });
-  ta.addEventListener('scroll', () => onPaneScroll(tab, 'editor'), { passive: true });
+  ta.addEventListener('scroll', () => onScrollEvent(tab, 'editor'), { passive: true });
   elEditors.appendChild(ta);
   tabs.push(tab);
   return tab;
@@ -649,7 +658,11 @@ function initTabDrag() {
     const { tab, ghost } = drag;
     const tearOff = ghost && isTornOff(e);
     end();
-    if (tearOff && tabs.includes(tab)) detachTab(tab, true);
+    if (!ghost || !tabs.includes(tab)) return;
+    // The capture sends this press's click to the strip instead of the tab, so a drag
+    // that goes nowhere (a click with a slight wobble) selects the tab here.
+    if (tearOff) detachTab(tab, true);
+    else switchTab(tab.id);
   });
   window.addEventListener('pointercancel', end);
   elTabs.addEventListener('lostpointercapture', end);

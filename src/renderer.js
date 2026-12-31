@@ -2,7 +2,7 @@
 // preload can stay a pure IPC bridge in a sandboxed renderer (window.md). This
 // file owns all tab/editor state; the main process is a stateless file service.
 
-import { marked } from '../node_modules/marked/lib/marked.esm.js';
+import { marked, Renderer } from '../node_modules/marked/lib/marked.esm.js';
 import DOMPurify from '../node_modules/dompurify/dist/purify.es.mjs';
 // highlight.js's own es/ entry points re-export a CommonJS build, which a
 // browser can't load; the cdn-assets package ships the same common-language
@@ -10,16 +10,18 @@ import DOMPurify from '../node_modules/dompurify/dist/purify.es.mjs';
 import hljs from '../node_modules/@highlightjs/cdn-assets/es/highlight.min.js';
 
 // Pure, DOM-free helpers live in pure.mjs so they can be unit-tested in Node.
-import { proportional, clampTocWidth, clampSplitFraction, comboToHtml, toEol, makeSlugger, normalizeEol, detectEol, samePath, stripBom, withBom, classifyImageSrc, smrDocUrl, classifyHref, resolveTheme, validLayout, suggestedName, cycleIndex, neighborAfterClose } from './pure.mjs';
+import { assignLines, monotonicPoints, interpolate, syncedScrollTop, clampTocWidth, clampSplitFraction, comboToHtml, toEol, makeSlugger, normalizeEol, detectEol, samePath, stripBom, withBom, classifyImageSrc, smrDocUrl, classifyHref, resolveTheme, validLayout, suggestedName, cycleIndex, neighborAfterClose } from './pure.mjs';
 
 // --- DOM handles -----------------------------------------------------------
 const elContent = document.getElementById('content');
 const elFilename = document.getElementById('filename');
+const elToc = document.getElementById('toc');
 const elTocList = document.getElementById('toc-list');
 const elPreview = document.getElementById('preview-pane');
 const elEditors = document.getElementById('editors');
 const elTabs = document.getElementById('tabs');
 const elDropOverlay = document.getElementById('drop-overlay');
+const elDropMsg = elDropOverlay.querySelector('.drop-msg');
 const btnTheme = document.getElementById('btn-theme');
 const btnRemote = document.getElementById('btn-remote');
 const btnToc = document.getElementById('btn-toc');
@@ -72,11 +74,26 @@ function tabLabel(tab) {
 // --- Rendering -------------------------------------------------------------
 const HEADINGS = 'h1, h2, h3, h4, h5, h6';
 
+// Block elements carry the source lines they came from, for scroll sync. The attribute
+// goes first in the tag, so one written in the document's own HTML can't override it.
+// Raw HTML gets a start line only: a <div> may be closed by a much later token.
+class LineRenderer extends Renderer {}
+for (const kind of ['heading', 'paragraph', 'code', 'blockquote', 'list', 'listitem', 'table', 'hr', 'html']) {
+  LineRenderer.prototype[kind] = function (token) {
+    const html = Renderer.prototype[kind].call(this, token);
+    if (token.line === undefined) return html; // inline html, or a token nested where lines aren't tracked
+    const end = kind === 'html' ? '' : ` data-end-line="${token.endLine}"`;
+    return html.replace(/^(\s*<[a-z][a-z0-9-]*)/i, `$1 data-line="${token.line}"${end}`);
+  };
+}
+
 // Markdown → sanitized HTML string. Styles are dropped here (and blocked by the
 // CSP) so a document can't restyle the app chrome; `input` stays allowed for
 // GFM task-list checkboxes.
 function parseMarkdown(md) {
-  return DOMPurify.sanitize(marked.parse(md), {
+  const tokens = assignLines(marked.lexer(md));
+  const html = marked.parser(tokens, { ...marked.defaults, renderer: new LineRenderer() });
+  return DOMPurify.sanitize(html, {
     ADD_ATTR: ['target'],
     FORBID_TAGS: ['style', 'form', 'button', 'textarea', 'select'],
     FORBID_ATTR: ['style']
@@ -167,7 +184,6 @@ function rewriteImages(root, tab) {
 
 function renderPreview(tab) {
   if (!tab) return;
-  const keepScroll = elPreview.scrollTop;
   const tpl = document.createElement('template');
   tpl.innerHTML = parseMarkdown(tab.el.value);
   rewriteImages(tpl.content, tab);
@@ -175,17 +191,20 @@ function renderPreview(tab) {
   assignHeadingIds();
   highlightCodeBlocks();
   buildToc();
-  observeHeadings();
-  setScrollSilently(elPreview, keepScroll);
   tab.previewStale = false;
+  previewPoints = null;
+  applyView(tab);
 }
 
-// Render the active tab's preview if it is on screen; in editor-only layout the
-// pane is hidden, so just remember it is out of date for when it comes back.
+// Render the active tab's preview if anything on screen depends on it. Editor-only
+// layout hides the pane but the contents list is still built from it; with that hidden
+// too, just remember it is out of date for when either comes back.
+const previewNeeded = () => currentLayout !== 'editor' || !document.body.classList.contains('toc-hidden');
+
 function refreshPreview(tab) {
   if (!tab) return;
-  if (currentLayout === 'editor') tab.previewStale = true;
-  else renderPreview(tab);
+  if (previewNeeded()) renderPreview(tab);
+  else tab.previewStale = true;
 }
 
 function assignHeadingIds() {
@@ -210,6 +229,7 @@ function highlightCodeBlocks() {
 
 function buildToc() {
   elTocList.innerHTML = '';
+  tocEntries = [];
   const headings = elContent.querySelectorAll(HEADINGS);
   if (headings.length === 0) {
     elTocList.innerHTML = '<li class="toc-empty">No headings</li>';
@@ -223,8 +243,9 @@ function buildToc() {
     a.href = `#${h.id}`;
     a.addEventListener('click', (e) => {
       e.preventDefault();
-      h.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
+      goToHeading(h);
     });
+    tocEntries.push({ h, a });
     li.appendChild(a);
     elTocList.appendChild(li);
   });
@@ -234,23 +255,55 @@ function buildToc() {
 // on each call so a change to that setting applies without a reload.
 const scrollBehavior = () => (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth');
 
-// Highlight the active TOC entry while scrolling the preview.
-const tocObserver = new IntersectionObserver(
-  (entries) => {
-    entries.forEach((entry) => {
-      if (!entry.isIntersecting) return;
-      const id = entry.target.id;
-      elTocList.querySelectorAll('a').forEach((a) => {
-        a.classList.toggle('active', a.getAttribute('href') === `#${id}`);
-      });
-    });
-  },
-  { root: elPreview, rootMargin: '0px 0px -75% 0px', threshold: 0 }
-);
+// Headings and their links in the contents list, in document order.
+let tocEntries = [];
+let tocActive = null; // the heading id last marked, so the list only moves when it changes
 
-function observeHeadings() {
-  tocObserver.disconnect();
-  elContent.querySelectorAll(HEADINGS).forEach((h) => tocObserver.observe(h));
+const TOC_EDGE_PX = 32; // a heading this close to the top of the view counts as reached
+
+function goToHeading(h) {
+  const tab = getActiveTab();
+  if (currentLayout !== 'editor') {
+    h.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
+  } else if (tab && h.dataset.line) {
+    tab.view = { lead: 'editor', line: Number(h.dataset.line) };
+    applyView(tab);
+  }
+}
+
+// Index of the heading the view is in: the last one at or above the top edge, the first
+// one before any is reached, and the last one once the pane is scrolled to its end.
+function currentHeading(tab) {
+  const pane = currentLayout === 'editor' ? tab.el : elPreview;
+  const max = pane.scrollHeight - pane.clientHeight;
+  if (max > 0 && pane.scrollTop >= max - 1) return tocEntries.length - 1;
+  let reached;
+  if (pane === elPreview) {
+    const edge = elPreview.getBoundingClientRect().top + TOC_EDGE_PX;
+    reached = ({ h }) => h.getBoundingClientRect().top <= edge;
+  } else {
+    const line = interpolate(getEditorPoints(tab), tab.el.scrollTop + TOC_EDGE_PX, 'y', 'line');
+    reached = ({ h }) => Number(h.dataset.line) <= line;
+  }
+  return Math.max(0, tocEntries.findLastIndex(reached));
+}
+
+// Mark the current heading in the contents list and, when it has changed, scroll the
+// list to show it. Otherwise the list is left where the user put it.
+function updateToc(tab) {
+  if (tocEntries.length === 0 || document.body.classList.contains('toc-hidden')) return;
+  const { h, a } = tocEntries[currentHeading(tab)];
+  if (!a.classList.contains('active')) {
+    elTocList.querySelector('a.active')?.classList.remove('active');
+    a.classList.add('active');
+  }
+  if (h.id === tocActive) return;
+  tocActive = h.id;
+  const list = elToc.getBoundingClientRect();
+  const link = a.getBoundingClientRect();
+  if (link.top < list.top || link.bottom > list.bottom) {
+    elToc.scrollTop += link.top - list.top - (list.height - link.height) / 2;
+  }
 }
 
 // In-document links (#fragment). Heading ids carry an "md-" prefix, so a plain
@@ -261,7 +314,7 @@ function scrollToFragment(fragment) {
   if (!frag) return;
   const target = elContent.querySelector(`#${CSS.escape(`md-${frag}`)}`)
     || elContent.querySelector(`#${CSS.escape(frag)}`);
-  if (target) target.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
+  if (target) goToHeading(target);
 }
 
 // A relative link to another Markdown file opens it as a tab. Untitled tabs have no
@@ -294,50 +347,157 @@ elContent.addEventListener('click', (e) => {
 // Debounce live preview so fast typing doesn't re-parse on every keystroke.
 let renderTimer = null;
 function scheduleRender() {
-  if (renderTimer) clearTimeout(renderTimer);
-  if (currentLayout === 'editor') {
+  clearTimeout(renderTimer);
+  renderTimer = null;
+  if (!previewNeeded()) {
     const tab = getActiveTab();
     if (tab) tab.previewStale = true;
     return;
   }
-  renderTimer = setTimeout(() => refreshPreview(getActiveTab()), 150);
+  renderTimer = setTimeout(() => {
+    renderTimer = null;
+    const tab = getActiveTab();
+    if (!tab) return;
+    // The edit may have added or removed lines above the viewport; the editor is where
+    // the user is looking, so its position is the one to keep.
+    if (canScroll(tab.el)) noteView(tab, 'editor');
+    refreshPreview(tab);
+  }, 150);
 }
 
-// --- Synchronized scrolling ------------------------------------------------
-// In split view, scrolling either pane scrolls the other to the same relative
-// position. Setting scrollTop fires a scroll event on the target, which would
-// echo back into an infinite loop; each direction sets a one-shot lock that the
-// echoed event consumes. We only arm the lock when the value actually changes,
-// so a no-op set can't leave a lock stuck and swallow a later real scroll.
-let lockEditor = false;
-let lockPreview = false;
+// --- Scroll position and sync ----------------------------------------------
+// Each tab remembers its place as `view`: the source line at the top of the pane the
+// user last scrolled (`lead`). Pixel offsets don't survive hiding a pane, resizing it,
+// or images loading in, but a line does, so every one of those re-applies the view. In
+// split view the other pane is then lined up with the lead by source line.
+let previewPoints = null; // measured from the rendered preview; null when out of date
+let editorPoints = null;  // { tab, value, width, points } for the last measured editor
 
-// Scroll `el` without triggering a sync back to the other pane.
+// Hidden copy of the active editor's text, one <div> per source line. A textarea can't
+// say where its soft-wrapped lines fall, so they are measured here instead.
+const elMirror = document.createElement('div');
+elMirror.className = 'editor editor-mirror';
+elMirror.setAttribute('aria-hidden', 'true');
+elEditors.appendChild(elMirror);
+
+const canScroll = (el) => el.scrollHeight > el.clientHeight;
+
+function getEditorPoints(tab) {
+  const { value, clientWidth: width } = tab.el;
+  const c = editorPoints;
+  if (c && c.tab === tab && c.width === width && c.value === value) return c.points;
+  elMirror.style.width = `${width}px`;
+  const lines = value.split('\n').map((text) => {
+    const div = document.createElement('div');
+    div.textContent = `${text}\n`; // the newline gives an empty line its height
+    return div;
+  });
+  elMirror.replaceChildren(...lines);
+  const top = elMirror.getBoundingClientRect().top;
+  const points = lines.map((div, line) => ({ line, y: div.getBoundingClientRect().top - top }));
+  elMirror.replaceChildren();
+  points.unshift({ line: -1, y: 0 });
+  points.push({ line: lines.length, y: tab.el.scrollHeight });
+  editorPoints = { tab, value, width, points: monotonicPoints(points) };
+  return editorPoints.points;
+}
+
+function getPreviewPoints(tab) {
+  if (previewPoints) return previewPoints;
+  const top = elPreview.getBoundingClientRect().top - elPreview.scrollTop;
+  const points = [{ line: -1, y: 0 }];
+  const add = (line, y) => { if (Number.isFinite(line)) points.push({ line, y: y - top }); };
+  elContent.querySelectorAll('[data-line]').forEach((el) => {
+    const rect = el.getBoundingClientRect();
+    if (rect.height === 0) return; // not laid out, e.g. inside a closed <details>
+    const line = parseInt(el.dataset.line, 10);
+    add(line, rect.top);
+    add(parseInt(el.dataset.endLine, 10), rect.bottom);
+    // Each table row is one source line, with the |---| line after the header.
+    if (el.tagName === 'TABLE') {
+      el.querySelectorAll('tr').forEach((tr, i) => {
+        if (i > 0) add(line + i + 1, tr.getBoundingClientRect().top);
+      });
+    }
+  });
+  const end = tab.el.value.split('\n').length;
+  previewPoints = monotonicPoints(points.filter((p) => p.line < end && p.y < elPreview.scrollHeight));
+  previewPoints.push({ line: end, y: elPreview.scrollHeight });
+  return previewPoints;
+}
+
+const paneEl = (tab, pane) => (pane === 'editor' ? tab.el : elPreview);
+const panePoints = (tab, pane) => (pane === 'editor' ? getEditorPoints(tab) : getPreviewPoints(tab));
+const paneVisible = (pane) => currentLayout === 'split' || currentLayout === pane;
+
+// Scrolling from code fires the same event a user's scroll does. Where each pane was
+// put is remembered so that event can be told apart and ignored.
+const placedAt = new WeakMap();
 function setScrollSilently(el, top) {
-  if (Math.abs(el.scrollTop - top) < 0.5) return;
-  if (el === elPreview) lockPreview = true;
-  else lockEditor = true;
   el.scrollTop = top;
+  placedAt.set(el, el.scrollTop); // read back: the browser clamps and rounds
+}
+const movedByUser = (el) => Math.abs(el.scrollTop - (placedAt.get(el) ?? 0)) >= 1;
+
+function noteView(tab, pane) {
+  tab.view = { lead: pane, line: interpolate(panePoints(tab, pane), paneEl(tab, pane).scrollTop, 'y', 'line') };
 }
 
-function onEditorScroll(ta) {
-  // Only the active editor is visible, so only it can be scrolled by the user.
-  if (currentLayout !== 'split' || ta !== getActiveTab()?.el) return;
-  if (lockEditor) { lockEditor = false; return; }
-  const target = proportional(ta, elPreview);
-  if (target !== null) setScrollSilently(elPreview, target);
-}
-
-function onPreviewScroll() {
+// Line the other pane up with `lead` in split view.
+function alignOther(tab, lead) {
   if (currentLayout !== 'split') return;
-  if (lockPreview) { lockPreview = false; return; }
-  const ta = getActiveTab()?.el;
-  if (!ta) return;
-  const target = proportional(elPreview, ta);
-  if (target !== null) setScrollSilently(ta, target);
+  const other = lead === 'editor' ? 'preview' : 'editor';
+  const top = syncedScrollTop(paneEl(tab, lead), paneEl(tab, other), panePoints(tab, lead), panePoints(tab, other));
+  if (top === null) scrollPaneToLine(tab, other, tab.view.line);
+  else setScrollSilently(paneEl(tab, other), top);
 }
 
-elPreview.addEventListener('scroll', onPreviewScroll, { passive: true });
+function scrollPaneToLine(tab, pane, line) {
+  setScrollSilently(paneEl(tab, pane), interpolate(panePoints(tab, pane), line, 'line', 'y'));
+}
+
+// Put the visible panes back at the tab's remembered place.
+function applyView(tab) {
+  if (!tab || tab.id !== activeId) return;
+  const lead = paneVisible(tab.view.lead) ? tab.view.lead : currentLayout;
+  scrollPaneToLine(tab, lead, tab.view.line);
+  alignOther(tab, lead);
+  updateToc(tab);
+}
+
+function onPaneScroll(tab, pane) {
+  if (!tab || tab.id !== activeId || !paneVisible(pane)) return;
+  const el = paneEl(tab, pane);
+  if (!movedByUser(el)) return;
+  placedAt.set(el, el.scrollTop);
+  noteView(tab, pane);
+  alignOther(tab, pane);
+  updateToc(tab);
+}
+
+// Record a scroll whose event has not been delivered yet, before the panes change.
+function settleView(tab) {
+  if (!tab) return;
+  onPaneScroll(tab, 'editor');
+  onPaneScroll(tab, 'preview');
+}
+
+// Images loading, a divider drag, and a window resize all move content under a fixed
+// pixel offset. Put the same source line back at the top.
+const paneResizes = new ResizeObserver(() => {
+  previewPoints = null;
+  applyView(getActiveTab());
+});
+[elContent, elPreview, elEditors].forEach((el) => paneResizes.observe(el));
+
+// While a render is pending the text has changed since it was last measured, and
+// measuring a long file on every keystroke that scrolls would stall typing. The render
+// takes the editor's position itself.
+function onScrollEvent(tab, pane) {
+  if (!renderTimer) onPaneScroll(tab, pane);
+}
+
+elPreview.addEventListener('scroll', () => onScrollEvent(getActiveTab(), 'preview'), { passive: true });
 
 // --- Tab creation / lifecycle ----------------------------------------------
 function makeTab({ path = null, name, content = '' }) {
@@ -347,6 +507,7 @@ function makeTab({ path = null, name, content = '' }) {
   ta.className = 'editor';
   ta.spellcheck = false;
   ta.value = norm;
+  ta.setSelectionRange(0, 0); // setting value leaves the caret at the end of the text
   ta.style.display = 'none';
 
   const tab = {
@@ -357,7 +518,8 @@ function makeTab({ path = null, name, content = '' }) {
     bom,
     eol: detectEol(text),
     el: ta,
-    previewScroll: 0,
+    view: { lead: 'editor', line: -1 }, // see "Scroll position and sync"; -1 is the very top
+    tocScroll: 0,
     previewStale: true,
     conflict: false,
     missing: false // the file was deleted on disk; set by main's file:gone
@@ -366,7 +528,7 @@ function makeTab({ path = null, name, content = '' }) {
   ta.addEventListener('input', () => onEdit(tab));
   ta.addEventListener('keydown', (e) => handleEditorKeys(e, tab));
   ta.addEventListener('blur', () => { tabPassThrough = false; });
-  ta.addEventListener('scroll', () => onEditorScroll(ta), { passive: true });
+  ta.addEventListener('scroll', () => onScrollEvent(tab, 'editor'), { passive: true });
   elEditors.appendChild(ta);
   tabs.push(tab);
   return tab;
@@ -429,38 +591,193 @@ async function closeTab(id) {
       if (!ok) return; // save dialog cancelled or write failed → keep the tab open
     }
   }
-  const idx = tabs.findIndex((t) => t.id === id);
+  removeTab(tab);
+}
+
+// Take a tab out of this window without asking about unsaved edits.
+function removeTab(tab) {
+  const idx = tabs.indexOf(tab);
+  if (idx < 0) return;
+  const { id } = tab;
   const wasActive = activeId === id;
   tab.el.remove();
   tabs = tabs.filter((t) => t.id !== id);
   afterTabsChange();
   if (!wasActive) return;
   // Hand off to the neighbor now sitting at the closed slot (or the last tab).
-  // Clearing activeId first keeps switchTab from saving the closed tab's scroll
-  // onto the wrong tab.
   const next = tabs[neighborAfterClose(tabs.length, idx)];
   activeId = null;
   if (next) switchTab(next.id);
   else showEmpty();
 }
 
+// --- Moving a tab to another window ----------------------------------------
+// The tab's whole state goes along, unsaved text included, except its undo history,
+// which belongs to the textarea and can't be handed over.
+// `how` is passed on to main and picks the destination (see tab:move there).
+async function moveTab(tab, how) {
+  if (tab.detaching) return;
+  tab.detaching = true;
+  if (tab.id === activeId) settleView(tab);
+  tab.el.readOnly = true; // an edit made during the hand-over would be lost
+  const { path, name, saved, bom, eol, conflict, missing, view } = tab;
+  const { value: text, selectionStart, selectionEnd } = tab.el;
+  let moved = false;
+  try {
+    moved = await window.md.moveTab({ path, name, saved, bom, eol, conflict, missing, view, text, selectionStart, selectionEnd }, how);
+  } catch (err) {
+    console.error('moving tab failed:', err);
+  }
+  tab.detaching = false;
+  tab.el.readOnly = false;
+  if (!moved) return;
+  removeTab(tab);
+  if (tabs.length === 0) window.md.forceQuit(); // its last tab has left; close the window
+}
+
+// Give the active tab a window of its own. A window's only tab already has one.
+function detachActive() {
+  if (tabs.length > 1) moveTab(getActiveTab(), {});
+}
+
+// Merge All Windows: hand everything to window `into`. A tab it refuses stays here.
+async function mergeInto(into) {
+  for (const tab of [...tabs]) {
+    if (tabs.includes(tab)) await moveTab(tab, { into });
+  }
+  if (tabs.length === 0) window.md.forceQuit(); // covers a window that had no tabs to start with
+}
+
+// Whether a tab holds text that is nowhere on disk.
+const hasOnlyCopy = (tab) => isDirty(tab) || tab.missing;
+
+function adoptTab({ id, tab: data, activate }) {
+  const { path, saved, bom, eol, conflict, missing, view } = data;
+  let { name } = data;
+  // One file never gets two tabs here. Keep whichever copy has unsaved text, and refuse
+  // the move if both do and they differ, since one of them would be lost.
+  const existing = path ? tabs.find((t) => samePath(t.path, path, window.md.platform)) : null;
+  if (existing) {
+    const incomingWork = data.text !== saved || missing;
+    if (incomingWork && hasOnlyCopy(existing) && data.text !== existing.el.value) {
+      switchTab(existing.id);
+      window.md.tabAdopted(id, false);
+      return;
+    }
+    if (!incomingWork || hasOnlyCopy(existing)) {
+      if (activate) switchTab(existing.id);
+      window.md.tabAdopted(id, true);
+      return;
+    }
+  }
+  // Untitled numbers are per window, so an arriving one may already be taken here.
+  const untitled = path ? null : /^Untitled-(\d+)$/.exec(name);
+  if (untitled) {
+    untitledCount = Math.max(untitledCount, Number(untitled[1]));
+    if (tabs.some((t) => t.name === name)) name = `Untitled-${++untitledCount}`;
+  }
+  const tab = makeTab({ path, name });
+  Object.assign(tab, { saved, bom, eol, conflict, missing, view });
+  tab.el.value = data.text;
+  tab.el.setSelectionRange(data.selectionStart, data.selectionEnd);
+  const show = activate || !getActiveTab() || existing?.id === activeId;
+  if (existing) removeTab(existing);
+  afterTabsChange();
+  if (show) switchTab(tab.id);
+  window.md.tabAdopted(id, true);
+}
+
+const DRAG_START_PX = 5;  // movement before a press on a tab counts as a drag
+const TEAR_OFF_PX = 40;   // distance from the tab strip at which letting go tears it off
+
+// Drag a tab clear of the strip to give it its own window, or onto another SMR window to
+// move it there. Main works out which window is under the cursor. Pointer capture keeps the
+// drag alive outside this window. The strip takes the capture, not the tab, because
+// renderTabBar() replaces the tab elements.
+function initTabDrag() {
+  let drag = null; // { tab, id, x, y, ghost }
+
+  const isOutside = (e) => e.clientX < 0 || e.clientX > window.innerWidth || e.clientY < 0 || e.clientY > window.innerHeight;
+  const isTornOff = (e) => {
+    const r = elTabs.getBoundingClientRect();
+    return e.clientY > r.bottom + TEAR_OFF_PX || e.clientY < r.top - TEAR_OFF_PX
+      || isOutside(e);
+  };
+
+  const end = () => {
+    if (!drag) return;
+    const { id, ghost } = drag;
+    drag = null; // first: releasing the capture fires lostpointercapture, which lands here
+    ghost?.remove();
+    document.body.classList.remove('tab-dragging');
+    if (elTabs.hasPointerCapture(id)) elTabs.releasePointerCapture(id);
+    window.md.dragTab(false);
+  };
+
+  elTabs.addEventListener('pointerdown', (e) => {
+    const el = e.target.closest('.tab');
+    if (e.button !== 0 || !el || e.target.closest('.tab-close')) return;
+    const tab = tabs.find((t) => String(t.id) === el.dataset.id);
+    if (tab) drag = { tab, id: e.pointerId, x: e.clientX, y: e.clientY, ghost: null };
+  });
+  // On the window, since a quick flick can leave the strip before the first move event.
+  window.addEventListener('pointermove', (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    if (!drag.ghost) {
+      if (!(e.buttons & 1)) { end(); return; } // released where we couldn't see it
+      if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < DRAG_START_PX) return;
+      elTabs.setPointerCapture(e.pointerId);
+      drag.ghost = document.createElement('div');
+      drag.ghost.className = 'tab-ghost';
+      document.body.append(drag.ghost);
+      document.body.classList.add('tab-dragging');
+    }
+    window.md.dragTab(isOutside(e));
+    const torn = isTornOff(e) && tabs.length > 1;
+    drag.ghost.textContent = torn ? `${drag.tab.name} (new window)` : drag.tab.name;
+    drag.ghost.classList.toggle('torn', torn);
+    drag.ghost.style.left = `${e.clientX + 12}px`;
+    drag.ghost.style.top = `${e.clientY + 12}px`;
+  });
+  window.addEventListener('pointerup', (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const { tab, ghost } = drag;
+    const tearOff = ghost && isTornOff(e);
+    end();
+    if (!ghost || !tabs.includes(tab)) return;
+    // The capture sends this press's click to the strip instead of the tab, so a drag
+    // that goes nowhere (a click with a slight wobble) selects the tab here.
+    if (tearOff) moveTab(tab, { dropped: true, only: tabs.length === 1 });
+    else switchTab(tab.id);
+  });
+  window.addEventListener('pointercancel', end);
+  elTabs.addEventListener('lostpointercapture', end);
+  window.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || !drag?.ghost) return;
+    e.preventDefault();
+    e.stopPropagation();
+    end();
+  }, true);
+}
+
 function switchTab(id) {
   const tab = tabs.find((t) => t.id === id);
   if (!tab) return;
-  // The preview pane is display:none in editor layout, where scrollTop reads 0,
-  // so only record it while it is actually showing.
-  const cur = getActiveTab();
-  if (cur && currentLayout !== 'editor') cur.previewScroll = elPreview.scrollTop;
+  const from = getActiveTab();
+  settleView(from);
+  if (from) from.tocScroll = elToc.scrollTop;
 
   activeId = id;
   tabs.forEach((t) => { t.el.style.display = t.id === id ? 'block' : 'none'; });
 
   document.body.classList.remove('no-tabs');
   refreshPreview(tab);
-  if (currentLayout !== 'editor') setScrollSilently(elPreview, tab.previewScroll || 0);
+  elToc.scrollTop = tab.tocScroll;
+  tocActive = null; // another document: make sure its place shows in the list
+  applyView(tab);
   updateActiveUi();
   renderTabBar();
-  if (currentLayout !== 'preview') tab.el.focus();
+  if (currentLayout !== 'preview') tab.el.focus({ preventScroll: true });
 }
 
 // Reconcile watched paths, the no-tabs class, the tab bar, and the dirty count
@@ -673,8 +990,15 @@ function applyExternal(tab, rawContent) {
     tab.missing = false;
     afterTabsChange();
   }
+  // Setting value moves the caret to the end and may move the scroll; put both back.
+  if (tab.id === activeId) settleView(tab);
+  const { selectionStart, selectionEnd } = tab.el;
   tab.el.value = norm;
-  if (tab.id === activeId) refreshPreview(tab);
+  tab.el.setSelectionRange(selectionStart, selectionEnd);
+  if (tab.id === activeId) {
+    refreshPreview(tab);
+    applyView(tab);
+  }
   updateTabLabel(tab);
   syncDirty();
 }
@@ -712,7 +1036,18 @@ function syncDirty() {
 
 // Main intercepted a window close because tabs are unsaved. Offer one Save All /
 // Don't Save / Cancel choice, reuse the per-tab save path, then let main proceed.
+let quitPrompt = false; // a quit can arrive while this window's own close is still asking
 async function handleQuitRequested() {
+  if (quitPrompt) return;
+  quitPrompt = true;
+  try {
+    await settleUnsaved();
+  } finally {
+    quitPrompt = false;
+  }
+}
+
+async function settleUnsaved() {
   const dirty = tabs.filter(isDirty);
   if (dirty.length === 0) { window.md.forceQuit(); return; }
   const choice = await window.md.confirmQuit(dirty.length);
@@ -761,6 +1096,11 @@ function toggleRemoteImages() {
 function toggleToc() {
   document.body.classList.toggle('toc-hidden');
   localStorage.setItem('tocHidden', document.body.classList.contains('toc-hidden') ? '1' : '0');
+  const tab = getActiveTab();
+  if (!tab) return;
+  if (tab.previewStale && previewNeeded()) renderPreview(tab);
+  tocActive = null;
+  updateToc(tab);
 }
 
 // --- Preview width ---------------------------------------------------------
@@ -780,9 +1120,7 @@ let currentLayout = 'split';
 
 function setLayout(mode) {
   const tab = getActiveTab();
-  const wasHidden = currentLayout === 'editor';
-  // Hiding the preview resets its scrollTop to 0, so bank the position first.
-  if (tab && !wasHidden && mode === 'editor') tab.previewScroll = elPreview.scrollTop;
+  settleView(tab);
 
   currentLayout = mode;
   document.body.classList.remove('layout-split', 'layout-preview', 'layout-editor');
@@ -790,11 +1128,10 @@ function setLayout(mode) {
   localStorage.setItem('layout', mode);
 
   // The preview is showing again: catch it up if edits landed while it was hidden.
-  if (tab && wasHidden && mode !== 'editor') {
-    if (tab.previewStale) renderPreview(tab);
-    setScrollSilently(elPreview, tab.previewScroll || 0);
-  }
-  if (tab && mode !== 'preview') tab.el.focus();
+  if (tab && tab.previewStale && mode !== 'editor') renderPreview(tab);
+  previewPoints = null; // the pane changed width
+  applyView(tab);
+  if (tab && mode !== 'preview') tab.el.focus({ preventScroll: true });
 }
 
 function cycleLayout() {
@@ -885,7 +1222,9 @@ initGutterKeys(gutterSplit, (dir) => setSplitPos(currentSplitFraction() + dir * 
 // is wrapped in a <kbd> chip.
 const SHORTCUTS = [
   ['New file', 'MOD+N'],
+  ['New window', 'MOD+Shift+N'],
   ['Open file', 'MOD+O'],
+  ['Open in new window', 'MOD+Shift+O'],
   ['Save', 'MOD+S'],
   ['Save As', 'MOD+Shift+S'],
   ['Reload from disk', 'MOD+R'],
@@ -987,6 +1326,13 @@ window.addEventListener('drop', async (e) => {
 
 // --- Wire up IPC + controls ------------------------------------------------
 window.md.onOpenTabs((list) => { (list || []).forEach(openFile); });
+window.md.onAdoptTab(adoptTab);
+window.md.onMergeInto(mergeInto);
+window.md.onDropHint((on) => {
+  elDropMsg.textContent = on ? 'Drop to move the tab here' : 'Drop to open';
+  elDropOverlay.classList.toggle('visible', on);
+});
+window.md.onSettingsChanged((changed) => { if (changed.theme) applyTheme(changed.theme, false); });
 window.md.onFileChanged(onFileChanged);
 window.md.onFileGone(onFileGone);
 window.md.onQuitRequested(handleQuitRequested);
@@ -998,6 +1344,7 @@ window.md.onMenuAction((action) => {
     case 'save-as': saveActiveAs(); break;
     case 'reload': reloadActive(); break;
     case 'close-tab': if (activeId) closeTab(activeId); break;
+    case 'detach-tab': detachActive(); break;
     case 'next-tab': cycleTab(1); break;
     case 'prev-tab': cycleTab(-1); break;
     case 'toggle-theme': toggleTheme(); break;
@@ -1009,6 +1356,7 @@ window.md.onMenuAction((action) => {
   }
 });
 
+initTabDrag();
 btnTheme.addEventListener('click', toggleTheme);
 btnRemote.addEventListener('click', toggleRemoteImages);
 btnToc.addEventListener('click', toggleToc);

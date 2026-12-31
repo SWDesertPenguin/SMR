@@ -18,7 +18,9 @@ macOS users: shortcuts use `⌘` in place of `Ctrl`, and the app shows them that
 - Multiple files open at once as tabs, with per-tab undo and unsaved-change markers
 - Edit Markdown with a live preview that updates as you type
 - Resizable panes: drag the dividers, or focus one and press the left and right arrow keys, to size the contents list and the editor/preview split; sizes are remembered
-- Synchronized scrolling in split view — scroll either side and the other follows
+- Multiple windows: open an empty one (`Ctrl+Shift+N`), open files in a new one (`Ctrl+Shift+O`), or drag a tab off the tab bar to give it its own; drop a tab on another window to move it there, or use **File → Merge All Windows**
+- Synchronized scrolling in split view — scroll either side and the other shows the same part of the document
+- Each tab keeps its place when you switch away and back
 - Cycle the layout (`Ctrl+E`) between split, preview-only, and editor-only
 - Preview-only keeps lines at a readable length by default; toggle full width (`Ctrl+Shift+E`) to let the text fill the window
 - Save (`Ctrl+S`) and Save As (`Ctrl+Shift+S`); new files default to a `.md` name
@@ -37,7 +39,9 @@ macOS users: shortcuts use `⌘` in place of `Ctrl`, and the app shows them that
 | Action               | Shortcut         |
 | -------------------- | ---------------- |
 | New file             | `Ctrl+N`         |
+| New window           | `Ctrl+Shift+N`   |
 | Open file            | `Ctrl+O`         |
+| Open in new window   | `Ctrl+Shift+O`   |
 | Save                 | `Ctrl+S`         |
 | Save As              | `Ctrl+Shift+S`   |
 | Reload from disk     | `Ctrl+R`         |

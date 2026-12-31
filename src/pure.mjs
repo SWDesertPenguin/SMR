@@ -4,13 +4,73 @@
 // top-level await: the renderer loads this file as a browser module, and main
 // loads it with require(), which needs Node 22.12+ (Electron 44 bundles Node 24).
 
-// Proportional scroll target: map the source pane's scroll fraction onto the
-// destination pane's scrollable range. Returns null if either can't scroll.
-export function proportional(src, dst) {
+// --- Scroll sync ---------------------------------------------------------------
+// The editor and the preview are lined up through source line numbers. Each pane is
+// described by a list of points, { line, y }, both strictly increasing: source line
+// `line` sits `y` px below the top of that pane's content. Lines are zero-based and
+// may be fractional between points.
+
+// Stamp every block token from marked's lexer with the source lines it covers:
+// `line` is its first line and `endLine` the line after its last non-blank one. A
+// token's `raw` is its exact source, so counting newlines is enough; containers strip
+// their markers (`>`, list indents) from nested tokens but keep the line count.
+export function assignLines(tokens, start = 0) {
+  let line = start;
+  for (const token of tokens) {
+    const raw = token.raw || '';
+    token.line = line;
+    token.endLine = line + raw.trimEnd().split('\n').length;
+    if (token.type === 'list') assignLines(token.items, line);
+    else if (token.type === 'list_item' || token.type === 'blockquote') assignLines(token.tokens || [], line);
+    line += raw.split('\n').length - 1;
+  }
+  return tokens;
+}
+
+// Sort measured points and drop the ones that would make the mapping run backwards.
+// When two share a line (a block ending where the next begins, or a container and its
+// first child) the lower one wins, which is where that line's text starts.
+export function monotonicPoints(points) {
+  const out = [];
+  for (const p of [...points].sort((a, b) => a.line - b.line || a.y - b.y)) {
+    const last = out[out.length - 1];
+    if (last && p.y <= last.y) continue;
+    if (last && p.line === last.line) out.pop();
+    out.push(p);
+  }
+  return out;
+}
+
+// Read `to` off the points at position `x` along `from`, linearly between neighbours
+// and clamped at both ends.
+export function interpolate(points, x, from, to) {
+  if (points.length === 0) return 0;
+  let lo = 0;
+  let hi = points.length - 1;
+  if (x <= points[lo][from]) return points[lo][to];
+  if (x >= points[hi][from]) return points[hi][to];
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (points[mid][from] <= x) lo = mid;
+    else hi = mid;
+  }
+  const a = points[lo];
+  const b = points[hi];
+  return a[to] + ((x - a[from]) / (b[from] - a[from])) * (b[to] - a[to]);
+}
+
+// Where to scroll `dst` so it shows the same source as `src`. The panes match at the
+// top edge of the viewport, except over the last screenful of the source pane, where
+// the matching height slides down to the bottom edge so both reach their ends together.
+// Returns null when the source pane can't scroll and so says nothing about position.
+export function syncedScrollTop(src, dst, srcPoints, dstPoints) {
   const srcMax = src.scrollHeight - src.clientHeight;
-  const dstMax = dst.scrollHeight - dst.clientHeight;
-  if (srcMax <= 0 || dstMax <= 0) return null;
-  return (src.scrollTop / srcMax) * dstMax;
+  if (srcMax <= 0) return null;
+  const ramp = Math.min(src.clientHeight, srcMax);
+  const f = Math.min(1, Math.max(0, (src.scrollTop - (srcMax - ramp)) / ramp));
+  const line = interpolate(srcPoints, src.scrollTop + f * src.clientHeight, 'y', 'line');
+  const top = interpolate(dstPoints, line, 'line', 'y') - f * dst.clientHeight;
+  return Math.max(0, Math.min(top, dst.scrollHeight - dst.clientHeight));
 }
 
 // Clamp a table-of-contents width (px) to [140, maxWidth] and round it.

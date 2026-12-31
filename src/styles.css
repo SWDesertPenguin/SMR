@@ -143,6 +143,26 @@ body.no-tabs #tabbar { display: none; }
 }
 .tab.conflict .tab-name { color: var(--warn); }
 
+/* Follows the pointer while a tab is dragged; highlighted once letting go would open
+   it in a new window. */
+.tab-ghost {
+  position: fixed;
+  z-index: 110;
+  max-width: 320px;
+  padding: 6px 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+  background: var(--bg);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 13px;
+}
+.tab-ghost.torn { color: var(--text); border-color: var(--accent); }
+body.tab-dragging, body.tab-dragging * { cursor: grabbing !important; user-select: none !important; }
+
 .tab-name {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -294,6 +314,18 @@ body.resizing * { cursor: col-resize !important; user-select: none !important; }
   font-size: 14px;
   line-height: 1.6;
   tab-size: 2;
+}
+
+/* Off-screen copy of the editor's text used to measure where its lines fall. It must
+   wrap exactly as the textarea does, so it shares .editor and only adds what a
+   textarea has built in. Its width is set to the textarea's from renderer.js. */
+.editor-mirror {
+  inset: 0 auto auto 0;
+  height: auto;
+  visibility: hidden;
+  pointer-events: none;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
 }
 
 #preview-pane {

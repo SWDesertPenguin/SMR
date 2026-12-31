@@ -2,21 +2,7 @@
 // `npm test` (`node --test`). No DOM or Electron needed.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { proportional, clampTocWidth, clampSplitFraction, comboToHtml, validTheme, resolveTheme, validLayout } from '../src/pure.mjs';
-
-test('proportional maps scroll fraction onto the other pane', () => {
-  const src = { scrollTop: 0, scrollHeight: 1000, clientHeight: 400 };
-  const dst = { scrollTop: 0, scrollHeight: 2000, clientHeight: 400 };
-  assert.equal(proportional({ ...src, scrollTop: 0 }, dst), 0, 'top maps to top');
-  assert.equal(proportional({ ...src, scrollTop: 600 }, dst), 1600, 'bottom maps to bottom');
-  assert.equal(proportional({ ...src, scrollTop: 300 }, dst), 800, 'halfway maps proportionally');
-});
-
-test('proportional returns null when a pane cannot scroll', () => {
-  const scrollable = { scrollTop: 100, scrollHeight: 1000, clientHeight: 400 };
-  assert.equal(proportional({ scrollTop: 0, scrollHeight: 400, clientHeight: 400 }, scrollable), null, 'source not scrollable');
-  assert.equal(proportional(scrollable, { scrollTop: 0, scrollHeight: 400, clientHeight: 400 }), null, 'dest not scrollable');
-});
+import { clampTocWidth, clampSplitFraction, comboToHtml, validTheme, resolveTheme, validLayout } from '../src/pure.mjs';
 
 test('clampTocWidth enforces min 140 and the given max, rounded', () => {
   assert.equal(clampTocWidth(50, 600), 140, 'clamps up to min');
